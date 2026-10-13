@@ -1,11 +1,15 @@
 // ==UserScript==
 // @name         musictheory.net — Code Studio
-// @namespace    https://www.musictheory.net/
-// @version      1.1.0
-// @description  Auto-grabs the exercise settings string and type, edits session stats, encodes/decodes musictheory.net verification codes, and can spoof the values the site's own Progress Report renders.
+// @namespace    urn:webcubed:mtn-code-studio
+// @version      1.2.0
+// @description  Encode, decode and spoof musictheory.net verification codes. Auto-grabs the exercise settings string and type.
+// @author       webcubed
+// @icon         https://www.musictheory.net/favicon.ico
+// @license      MIT
 // @match        https://www.musictheory.net/exercises/*
 // @match        https://www.musictheory.net/verify*
 // @grant        none
+// @run-at       document-start
 // @noframes
 // ==/UserScript==
 
@@ -354,22 +358,47 @@ function autoGrab() {
 }
 
 /* ── State ──────────────────────────────────────────────────────────── */
-const LS_KEY = "mtn-code-studio-v1";
-const state = { name: "", version: 0, records: [emptyRecord()], spoof: false };
+// v2 bumped the defaults (spoof on, advanced view), so the old key is only
+// read for migration — anything written under it predates those defaults.
+const LS_KEY = "mtn-code-studio-v2";
+const LS_KEY_V1 = "mtn-code-studio-v1";
+const state = { name: "", version: 0, records: [emptyRecord()], spoof: true, view: "advanced" };
 let siteDecoder = null;
 let lastGrab = null;
 
+// Filled in by installReportHook once the open sheet is known; refreshReport
+// re-renders it so the numbers track the form. Module scope because save()
+// lives out here too.
+let refreshReport = null;
+
 function save() {
   try { localStorage.setItem(LS_KEY, JSON.stringify(state)); } catch {}
+  scheduleRefresh();
 }
+
+// Debounced so dragging a field doesn't hammer the site's renderer.
+let refreshTimer = 0;
+function scheduleRefresh() {
+  if (!state.spoof || !refreshReport) return;
+  clearTimeout(refreshTimer);
+  refreshTimer = setTimeout(() => { try { refreshReport(); } catch {} }, 100);
+}
+
 function load() {
-  try {
-    const s = JSON.parse(localStorage.getItem(LS_KEY) || "null");
-    if (s && typeof s.name === "string" && Array.isArray(s.records) && s.records.length) {
-      Object.assign(state, { name: s.name, version: +s.version || 0, records: s.records, spoof: !!s.spoof });
-      return true;
-    }
-  } catch {}
+  const read = (key) => {
+    try { return JSON.parse(localStorage.getItem(key) || "null"); } catch { return null; }
+  };
+  const s = read(LS_KEY) || read(LS_KEY_V1);
+  if (s && typeof s.name === "string" && Array.isArray(s.records) && s.records.length) {
+    Object.assign(state, {
+      name: s.name,
+      version: +s.version || 0,
+      records: s.records,
+      spoof: s.spoof === undefined ? true : !!s.spoof,
+      view: s.view === "simple" ? "simple" : "advanced",
+    });
+    return true;
+  }
   return false;
 }
 
@@ -452,6 +481,16 @@ const css = `
 .mtc pre{margin:6px 0 0;padding:8px;background:#0a0d12;border:1px solid #262c38;border-radius:7px;overflow:auto;
   font:11px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;color:#9aa4b8;white-space:pre-wrap;word-break:break-word}
 .mtc-badge{display:inline-block;padding:1px 7px;border-radius:999px;border:1px solid #333a49;background:#171b24;font-size:11px}
+.mtc [hidden]{display:none!important}
+.mtc-hb{display:flex;align-items:center;gap:8px;margin:0 0 10px}
+.mtc-hb .mtc-h{flex:1;margin:0}
+.mtc-seg{display:inline-flex;border:1px solid #333a49;border-radius:8px;overflow:hidden}
+.mtc-seg button{border:0;background:#171b24;color:#8b93a5;cursor:pointer;font:inherit;font-size:11.5px;padding:5px 10px}
+.mtc-seg button+button{border-left:1px solid #333a49}
+.mtc-seg button[aria-pressed=true]{background:#2b5cd9;color:#fff}
+.mtc-time{display:grid;grid-template-columns:1fr 1fr auto;gap:5px;align-items:center}
+.mtc-time input{min-width:0}
+.mtc-time .mtc-badge{font-variant-numeric:tabular-nums}
 `;
 
 const el = (tag, attrs = {}, children = []) => {
@@ -476,29 +515,36 @@ function mount() {
     el("b", { text: "Encode session" }),
     el("button", { class: "mtc-x", type: "button", "aria-label": "Close", text: "✕" }),
   ]);
-  panel.append(head);
+  const segBtns = {
+    simple: el("button", { type: "button", "aria-pressed": "false", text: "Simple" }),
+    advanced: el("button", { type: "button", "aria-pressed": "true", text: "Advanced" }),
+  };
+  const seg = el("div", { class: "mtc-seg", role: "group", "aria-label": "View" }, [segBtns.simple, segBtns.advanced]);
+  panel.append(el("div", { class: "mtc-hb" }, [head, seg]));
 
   const fName = el("input", { id: "mtc-name", type: "text", autocomplete: "off", spellcheck: "false" });
   const fVer = el("input", { id: "mtc-ver", type: "number", min: "0", step: "1", inputmode: "numeric" });
+  const verRow = el("div", { class: "mtc-f2 adv" }, [
+    el("div", {}, [el("label", { for: "mtc-ver", text: "Version" }), fVer]),
+    el("div", {}, [el("label", { text: "records" }), el("div", { class: "mtc-badge", id: "mtc-count", text: "1" })]),
+  ]);
   panel.append(el("div", { class: "mtc-f" }, [
     el("div", {}, [el("label", { for: "mtc-name", text: "Name" }), fName]),
-    el("div", { class: "mtc-f2" }, [
-      el("div", {}, [el("label", { for: "mtc-ver", text: "Version" }), fVer]),
-      el("div", {}, [el("label", { text: "records" }), el("div", { class: "mtc-badge", id: "mtc-count", text: "1" })]),
-    ]),
+    verRow,
   ]));
 
   const recWrap = el("div");
-  const addBtn = el("button", { class: "mtc-b", type: "button", text: "+ add record" });
+  const addBtn = el("button", { class: "mtc-b adv", type: "button", text: "+ add record" });
   panel.append(recWrap, addBtn);
 
   const out = el("div", { class: "mtc-out", id: "mtc-encout", hidden: true });
   const status = el("div", { class: "mtc-meta", role: "status", "aria-live": "polite" });
   const encBtn = el("button", { class: "mtc-b pri", type: "button", text: "Encode" });
-  const grabBtn = el("button", { class: "mtc-b", type: "button", text: "Grab from page" });
+  const grabBtn = el("button", { class: "mtc-b adv", type: "button", text: "Grab from page" });
   panel.append(el("div", { class: "mtc-t" }, [encBtn, grabBtn]), out, status);
-  panel.append(el("p", { class: "mtc-note",
-    text: "Slot 6 of each record is a checksum constant — it is never transmitted and must stay 0; any other value makes the site reject the code." }));
+  const slotNote = el("p", { class: "mtc-note adv",
+    text: "Slot 6 of each record is a checksum constant — it is never transmitted and must stay 0; any other value makes the site reject the code." });
+  panel.append(slotNote);
 
   const spoofBox = el("input", { type: "checkbox", id: "mtc-spoof" });
   const hookTag = el("span", { class: "mtc-badge", id: "mtc-hook", text: "report hook: probing…" });
@@ -507,7 +553,7 @@ function mount() {
     [spoofBox, "Spoof progress report", hookTag]));
   spoofBox.addEventListener("change", () => { state.spoof = spoofBox.checked; save(); });
 
-  const dz = el("div", { class: "mtc-dz" });
+  const dz = el("div", { class: "mtc-dz adv" });
   dz.append(el("div", { class: "mtc-h" }, [el("b", { text: "Decode code" })]));
   const ta = el("textarea", { spellcheck: "false", "aria-label": "Code to decode",
     placeholder: "A-G16Q6-76PKX-…-Z   (paste any musictheory.net code)" });
@@ -516,7 +562,7 @@ function mount() {
   dz.append(ta, el("div", { class: "mtc-t" }, [decBtn]), decOut);
   panel.append(dz);
 
-  const det = el("details");
+  const det = el("details", { class: "adv" });
   const pre = el("pre", { text: "" });
   det.append(el("summary", { text: "payload array" }), pre);
   out.append(det);
@@ -552,12 +598,23 @@ function mount() {
       type.value = String(r.type);
       type.addEventListener("change", () => { r.type = +type.value; save(); });
 
-      const hint = el("span", { class: "mtc-badge", text: fmtTime(r.time) });
-      const tf = field("time (seconds)", "time", r.time, r, {
-        onInput: (inp) => { hint.textContent = fmtTime(Math.max(0, +inp.value || 0)); },
-      });
+      // r.time stays in seconds — that is what the payload wants; only the
+      // editor splits it into minutes and seconds, with a live preview.
+      const total = Math.max(0, r.time | 0);
+      const tMin = el("input", { type: "number", min: "0", step: "1", inputmode: "numeric",
+        value: (total / 60) | 0, "aria-label": `Record ${i + 1} time (minutes)` });
+      const tSec = el("input", { type: "number", min: "0", step: "1", inputmode: "numeric",
+        value: total % 60, "aria-label": `Record ${i + 1} time (seconds)` });
+      const tHint = el("span", { class: "mtc-badge", "aria-label": "time preview", text: fmtTime(total) });
+      const syncTime = () => {
+        r.time = Math.max(0, +tMin.value || 0) * 60 + Math.max(0, +tSec.value || 0);
+        tHint.textContent = fmtTime(r.time);
+        save();
+      };
+      tMin.addEventListener("input", syncTime);
+      tSec.addEventListener("input", syncTime);
 
-      const rm = el("button", { class: "mtc-x", type: "button", text: "✕",
+      const rm = el("button", { class: "mtc-x adv", type: "button", text: "✕",
         "aria-label": `Remove record ${i + 1}` });
       rm.addEventListener("click", () => {
         if (state.records.length < 2) return;
@@ -569,16 +626,36 @@ function mount() {
       recWrap.append(el("div", { class: "mtc-rec" }, [
         el("div", { class: "mtc-rec-h" }, [el("span", { text: `record ${i + 1}` }), rm]),
         el("div", { class: "mtc-grid" }, [
-          el("div", { class: "mtc-s" }, [el("label", { for: setId, text: "settings string" }), settings]),
-          el("div", {}, [el("label", { for: typeId, text: "type" }), type]),
-          el("div", {}, [el("label", { text: "time (seconds)" }), el("div", { class: "mtc-row" }, [tf.input, hint])]),
-          field("correct", "correct", r.correct, r).wrap,
-          field("total", "total", r.total, r).wrap,
-          field("skipped", "skipped", r.skipped, r).wrap,
+          el("div", { class: "mtc-s adv" }, [el("label", { for: setId, text: "settings string" }), settings]),
+          el("div", { class: "adv" }, [el("label", { for: typeId, text: "type" }), type]),
+          el("div", { class: "mtc-s" }, [
+            el("label", { text: "time" }),
+            el("div", { class: "mtc-time" }, [
+              tMin, tSec, tHint,
+            ]),
+          ]),
+          field(`Record ${i + 1} correct`, "correct", r.correct, r).wrap,
+          field(`Record ${i + 1} total`, "total", r.total, r).wrap,
+          el("div", { class: "adv" }, [field(`Record ${i + 1} skipped`, "skipped", r.skipped, r).wrap]),
         ]),
       ]));
     });
+    applyView();
   }
+
+  // Simple keeps only what the code needs to look plausible at a glance:
+  // name, time, correct, total, and the spoof toggle. Settings and type are
+  // always auto-detected, so they stay in advanced along with the rest.
+  function applyView() {
+    const simple = state.view === "simple" && !location.pathname.startsWith("/verify");
+    panel.dataset.view = simple ? "simple" : "advanced";
+    for (const n of panel.querySelectorAll(".adv")) n.hidden = simple;
+    segBtns.simple.setAttribute("aria-pressed", String(simple));
+    segBtns.advanced.setAttribute("aria-pressed", String(!simple));
+  }
+  const setView = (v) => { state.view = v; applyView(); save(); };
+  segBtns.simple.addEventListener("click", () => setView("simple"));
+  segBtns.advanced.addEventListener("click", () => setView("advanced"));
 
   const setStatus = (node, cls, text) => {
     node.textContent = "";
@@ -704,6 +781,66 @@ function mount() {
     return false;
   }
 
+  /* Live report refresh -------------------------------------------------
+     The sheet's `update()` is one of several zero-arg methods on its
+     prototype, so it cannot be named directly. Instead we wrap the app's
+     request method — the one that receives the sheet as its first argument —
+     then find `update()` by looking for the zero-arg method that calls back
+     into that same key. Both names come from the site, so they survive
+     minifier renames together. */
+  let sheetRef = null, requestKey = null, updateFn = null;
+
+  function installSheetHook() {
+    if (requestKey) return true;
+    const ns = globalThis[Symbol.for("__N$$__")]?.$;
+    if (!ns) return false;
+    const tryObj = (obj) => {
+      if (!obj || (typeof obj !== "object" && typeof obj !== "function")) return false;
+      for (const k of Object.getOwnPropertyNames(obj)) {
+        if (k === "constructor") continue;
+        const d = Object.getOwnPropertyDescriptor(obj, k);
+        if (typeof d?.value !== "function" || d.value.length !== 2) continue;
+        if (!/\.identifier\)/.test(String(d.value))) continue;
+        const orig = d.value;
+        try {
+          Object.defineProperty(obj, k, {
+            configurable: true, writable: true,
+            value: function (sheet, format) { sheetRef = sheet; return orig.call(this, sheet, format); },
+          });
+        } catch { return false; }
+        requestKey = k;
+        return true;
+      }
+      return false;
+    };
+    for (const v of Object.values(ns)) {
+      if (typeof v === "function") { if (tryObj(v.prototype)) return true; continue; }
+      if (tryObj(v)) return true;
+      const p = Object.getPrototypeOf(v);
+      if (p && p !== Object.prototype && tryObj(p)) return true;
+    }
+    return false;
+  }
+
+  function reportUpdate() {
+    if (updateFn) return updateFn;
+    const proto = sheetRef && Object.getPrototypeOf(sheetRef);
+    if (!proto || !requestKey) return null;
+    for (const k of Object.getOwnPropertyNames(proto)) {
+      if (k === "constructor") continue;
+      const d = Object.getOwnPropertyDescriptor(proto, k);
+      if (typeof d?.value !== "function" || d.value.length !== 0) continue;
+      if (String(d.value).includes(requestKey + "(")) { updateFn = d.value; break; }
+    }
+    return updateFn;
+  }
+
+  // Called (debounced) from save() so an open report tracks the form.
+  refreshReport = () => {
+    const fn = reportUpdate();
+    if (fn && sheetRef) fn.call(sheetRef);
+  };
+
   function doDecode() {
     const raw = ta.value.trim();
     if (!raw) { setStatus(status, "mtc-err", "paste a code first"); return; }
@@ -787,7 +924,15 @@ function mount() {
   };
   openBtn.addEventListener("click", () => setOpen(true));
   head.querySelector(".mtc-x").addEventListener("click", () => setOpen(false));
-  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !panel.hidden) setOpen(false); });
+  // The exercise binds keydown on `document`, so digits typed into our fields
+  // are answered as if by the player. Intercept on `window` in the capture
+  // phase — that runs before the document listener, which then never fires.
+  const swallow = (e) => {
+    if (panel.hidden || !root.contains(e.target)) return;
+    if (e.key === "Escape") setOpen(false);
+    e.stopImmediatePropagation();
+  };
+  for (const type of ["keydown", "keypress", "keyup"]) window.addEventListener(type, swallow, true);
 
   /* --- boot --- */
   load();
@@ -803,6 +948,7 @@ function mount() {
   let hookTries = 0;
   const tryHook = () => {
     const key = installReportHook();
+    installSheetHook();
     if (key) { hookTag.textContent = "report hook ✓"; hookTag.title = "wrapped " + key; return; }
     hookTag.textContent = "report hook: probing…";
     if (++hookTries < 40) setTimeout(tryHook, 250);

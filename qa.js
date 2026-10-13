@@ -97,16 +97,21 @@ async function run(url, checks) {
     __shot: "qa-exercise.png",
     encode: `(function(){document.querySelector('.mtc-btn')?.click();
       [...document.querySelectorAll('.mtc-b')].find(b=>b.textContent==='Grab from page').click();
-      document.getElementById('mtc-name').value='Nathan Lai';
-      document.getElementById('mtc-name').dispatchEvent(new Event('input',{bubbles:true}));
+      const set=(sel,v)=>{const n=document.querySelector(sel); n.value=v;
+        n.dispatchEvent(new Event('input',{bubbles:true}));};
+      set('#mtc-name','Nathan Lai');
       const r=document.querySelectorAll('.mtc-rec')[0];
-      const q=(i)=>r.querySelectorAll('input[type=number]')[i];
-      q(0).value=351;q(0).dispatchEvent(new Event('input',{bubbles:true}));
-      q(1).value=40;q(1).dispatchEvent(new Event('input',{bubbles:true}));
-      q(2).value=40;q(2).dispatchEvent(new Event('input',{bubbles:true}));
-      q(3).value=0;q(3).dispatchEvent(new Event('input',{bubbles:true}));
+      const q=(aria)=>r.querySelector('input[aria-label="'+aria+'"]');
+      q('Record 1 time (minutes)').value='5';
+      q('Record 1 time (minutes)').dispatchEvent(new Event('input',{bubbles:true}));
+      q('Record 1 time (seconds)').value='51';
+      q('Record 1 time (seconds)').dispatchEvent(new Event('input',{bubbles:true}));
+      q('Record 1 correct').value='40';q('Record 1 correct').dispatchEvent(new Event('input',{bubbles:true}));
+      q('Record 1 total').value='40';q('Record 1 total').dispatchEvent(new Event('input',{bubbles:true}));
+      q('Record 1 skipped').value='0';q('Record 1 skipped').dispatchEvent(new Event('input',{bubbles:true}));
       [...document.querySelectorAll('.mtc-b')].find(b=>b.textContent==='Encode').click();
       return document.querySelector('.mtc-code')?.textContent||'NO CODE';})()`,
+    timePreview: `document.querySelector('.mtc-time .mtc-badge')?.textContent||''`,
     selfCheck: `document.querySelector('#mtc-encout .mtc-ok,#mtc-encout .mtc-err')?.textContent||''`,
     panelBox: `(function(){const p=document.querySelector('.mtc-panel');if(!p)return 'NONE';
       const r=p.getBoundingClientRect(), vis=getComputedStyle(p).display!=='none';
@@ -117,6 +122,27 @@ async function run(url, checks) {
       [...document.querySelectorAll('.mtc-b')].find(b=>b.textContent==='Decode').click();
       return document.querySelector('#mtc-decout .mtc-meta')?.textContent||'NO DECODE';})()`,
     hookState: `document.getElementById('mtc-hook')?.textContent||''`,
+    keySwallow: `(function(){
+      const i=document.querySelector('.mtc-rec input[aria-label="Record 1 time (minutes)"]');
+      if(!i) return 'NO INPUT';
+      i.focus();
+      let reached=false;
+      const obs=(e)=>{ if(e.key==='7') reached=true; };
+      document.addEventListener('keydown',obs);
+      i.dispatchEvent(new KeyboardEvent('keydown',{key:'7',bubbles:true,cancelable:true}));
+      document.removeEventListener('keydown',obs);
+      return reached?'LEAKED':'BLOCKED';})()`,
+    viewSimple: `(function(){[...document.querySelectorAll('.mtc-seg button')].find(b=>b.textContent==='Simple').click();
+      const vis=(sel)=>{const n=document.querySelector(sel); return !!n && !n.closest('[hidden]');};
+      return JSON.stringify({view:document.querySelector('.mtc-panel').dataset.view,
+        settings:vis('input[aria-label="Record 1 settings string"]'),
+        type:vis('select[aria-label="Record 1 exercise type"]'),
+        skipped:vis('input[aria-label="Record 1 skipped"]'),
+        name:vis('#mtc-name'), correct:vis('input[aria-label="Record 1 correct"]'),
+        minutes:vis('input[aria-label="Record 1 time (minutes)"]')});})()`,
+    viewAdvanced: `(function(){[...document.querySelectorAll('.mtc-seg button')].find(b=>b.textContent==='Advanced').click();
+      const n=document.querySelector('input[aria-label="Record 1 settings string"]');
+      return document.querySelector('.mtc-panel').dataset.view+'/'+(!n.closest('[hidden]'));})()`,
     openReport: `(async function(){
       const box=document.getElementById('mtc-spoof');
       if(box && !box.checked){box.click();}
@@ -159,6 +185,21 @@ async function run(url, checks) {
       const m=/Progress Report for [^\\n]*/.exec(document.body.innerText||'');
       return JSON.stringify({rows, code, title:m?m[0]:'', hook:document.getElementById('mtc-hook')?.textContent||''});
     })()`,
+    refresh: `(async function(){
+      const sleep=(ms)=>new Promise(r=>setTimeout(r,ms));
+      document.querySelector('.mtc-btn')?.click();
+      await sleep(200);
+      const n=document.querySelector('.mtc-rec input[aria-label="Record 1 correct"]');
+      n.value='37'; n.dispatchEvent(new Event('input',{bubbles:true}));
+      await sleep(600);
+      const rows={};
+      for(const e of document.querySelectorAll('*')){
+        if(e.children.length) continue;
+        const k=(e.textContent||'').trim();
+        if((k!=='Score'&&k!=='Time')||rows[k]) continue;
+        rows[k]=(e.nextElementSibling?.textContent||e.parentElement?.nextElementSibling?.textContent||'').trim();
+      }
+      return JSON.stringify(rows);})()`,
   }));
   console.log("--- /verify#<code> ---");
   const code = a.encode;
@@ -170,6 +211,7 @@ async function run(url, checks) {
   console.log("--- /exercises/chord/<settings> ---");
   const c = await run("https://www.musictheory.net/exercises/chord/998byyngneyyyyyy", Object.assign({}, shared, {
     __shot: "qa-chord.png",
+    spoofOn: `document.getElementById('mtc-spoof')?.checked`,
   }));
 
   chrome.kill();
@@ -199,6 +241,16 @@ async function run(url, checks) {
     must(b.decoded === "Nathan Lai", "verify-page decode", b.decoded),
     must(a.hookState.includes("✓"), "report hook installed", a.hookState),
     must(spoofed(a.openReport, a.encode), "spoofed progress report", a.openReport),
+    must(a.timePreview === "5:51", "time preview", a.timePreview),
+    must(a.keySwallow === "BLOCKED", "keys stay in the panel", a.keySwallow),
+    must((() => { try { return JSON.parse(a.viewSimple); } catch { return {}; } })().settings === false &&
+         JSON.parse(a.viewSimple).type === false && JSON.parse(a.viewSimple).skipped === false &&
+         JSON.parse(a.viewSimple).name === true && JSON.parse(a.viewSimple).correct === true,
+         "simple view hides settings/type/skipped", a.viewSimple),
+    must(a.viewAdvanced === "advanced/true", "advanced view restores settings", a.viewAdvanced),
+    must((() => { try { return JSON.parse(a.refresh); } catch { return {}; } })().Score === "37/40, 93%",
+         "live report refresh", a.refresh),
+    must(c.spoofOn === true, "spoof defaults to on", c.spoofOn),
     must(c.settings === "998byyngneyyyyyy" && c.type === "5", "url-borne settings + chord type", `${c.settings}/${c.type}`),
   ].every(Boolean);
   console.log(pass ? "\nQA PASS" : "\nQA FAIL");
