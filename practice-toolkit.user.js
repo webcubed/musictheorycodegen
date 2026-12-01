@@ -2,7 +2,7 @@
 // @name         Music Practice Toolkit
 // @namespace    urn:webcubed:music-practice-toolkit
 // @version      2.0.0
-// @description  makes musictheory.net codes and sets the rhythm trainer email score
+// @description  Makes musictheory.net codes and sets The Rhythm Trainer email score.
 // @author       webcubed
 // @license      MIT
 // @homepageURL  https://github.com/webcubed/musictheorycodegen
@@ -900,7 +900,7 @@ function mount() {
   const copyBtn = el("button", { class: "mtc-b sm", type: "button", text: "Copy" });
   copyBtn.addEventListener("click", () => copy(currentCode, copyBtn));
   const verifyLink = el("a", { class: "mtc-b sm", target: "_blank", rel: "noreferrer", text: "Open /verify ↗" });
-  const selfCheck = el("span", { class: "mtc-ok", text: "self-check ✓" });
+  const selfCheck = el("span", { class: "mtc-ok", text: "Self-check ✓" });
   out.append(
     el("div", { class: "mtc-out-body" }, [codeEl, staleNote, payloadBox]),
     el("div", { class: "mtc-out-foot" }, [
@@ -1151,7 +1151,7 @@ function mount() {
     verifyLink.href = verifyUrl(code);
     payloadPre.textContent = JSON.stringify(payload);
     const check = CODEC.decode(code);
-    selfCheck.textContent = check.ok ? "self-check ✓" : "self-check ✗";
+    selfCheck.textContent = check.ok ? "Self-check ✓" : "Self-check ✗";
     selfCheck.className = check.ok ? "mtc-ok" : "mtc-err";
     out.classList.remove("stale");
     staleNote.hidden = true;
@@ -1362,9 +1362,9 @@ function mount() {
         el("pre", { text: `${state.name} · v${state.version}\n${rows.join("\n")}` }),
       ]),
       el("div", { class: "mtc-out-foot" }, [
-        el("span", { class: "mtc-ok", text: "checksum ✓" }),
+        el("span", { class: "mtc-ok", text: "Checksum ✓" }),
         built && site && site.ok !== built.ok
-          ? el("span", { class: "mtc-err", text: "decoders disagree" }) : null,
+          ? el("span", { class: "mtc-err", text: "Decoders disagree" }) : null,
         el("span", { class: "mtc-spacer" }),
         el("span", { class: "mtc-meta", text: "Loaded into the form" }),
       ]),
