@@ -1,5 +1,4 @@
-// Loads /verify#<code> with NO userscript injected and reports what the
-// site's own checker renders.
+// Open /verify#<code> without the userscript and print what the site shows.
 const { spawn } = require("child_process");
 const PORT = 9334;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

@@ -1,4 +1,4 @@
-// Extract the encoder/decoder closure from a local copy of the site's tenuto.js.
+// Pull the encoder/decoder out of a local tenuto.js.
 const fs = require("fs");
 const input = process.argv[2];
 if (!input) {

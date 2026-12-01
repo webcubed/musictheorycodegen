@@ -2,7 +2,7 @@
 // @name         Music Practice Toolkit
 // @namespace    urn:webcubed:music-practice-toolkit
 // @version      2.0.0
-// @description  Encode and spoof musictheory.net codes, and set the emailed score in The Rhythm Trainer.
+// @description  makes musictheory.net codes and sets the rhythm trainer email score
 // @author       webcubed
 // @license      MIT
 // @homepageURL  https://github.com/webcubed/musictheorycodegen
@@ -23,10 +23,8 @@
 if (!/(^|\.)musictheory\.net$/.test(location.hostname)) return;
 
 // Codec
-// The block between the markers is the site's own encoder/decoder, copied
-// from the tenuto.js served with its exercise pages. It stays minified so
-// the build can keep it byte-for-byte identical to the site's copy.
-// The wrappers below expose it as plain functions.
+// The site's own encoder/decoder, extracted from tenuto.js. It stays
+// minified so it matches the site's copy.
 const CODEC = (() => {
   const t = { $: {}, i: (o) => o, g: Symbol("g"), x: 1, n: 2, r: null };
   t.$.N$2t = { isFunction: (v) => typeof v === "function", log: () => {} };
@@ -246,8 +244,7 @@ const CODEC = (() => {
     return out;
   };
 
-  // Shared by the built-in class and the hooked site class: the first
-  // no-arg call must return the code, later calls receive decoded values.
+  // First no-arg call returns the code; later calls get decoded values.
   const run = (fn, code) => {
     const vals = [];
     let ok = false;
@@ -267,10 +264,8 @@ const CODEC = (() => {
 
   const decode = (code) => run(G.N$s9.bind(G), code);
 
-  // Locate the site's own decoder under globalThis[Symbol.for("__N$$__")].
-  // The class key differs per build (N$3st on /exercises, N$jst on /verify)
-  // but the statics are always N$s9/N$a9/N$L2/N$f9 — probe by behaviour
-  // rather than trusting a name that a rebuild could change.
+  // The decoder's minified name changes between builds, so probe the
+  // statics by behavior instead.
   const findSiteDecoder = (probe) => {
     const root = globalThis[Symbol.for("__N$$__")]?.$;
     if (!root) return null;
@@ -285,10 +280,8 @@ const CODEC = (() => {
     }
     for (const fn of fns) {
       let calls = 0, ret;
-      // Hand out a valid code once, then undefined: decode answers `true`,
-      // every other candidate stays bounded (encode stops after the first
-      // undefined, checksum/hash return a non-boolean, anything else throws
-      // and is caught).
+      // Give it a valid code once, then undefined. Real decode returns true;
+      // the other candidates stop or throw.
       try { ret = fn(() => (++calls === 1 ? probe : undefined)); } catch { continue; }
       if (ret === true && calls > 1) return fn;
     }
@@ -349,14 +342,13 @@ function sanitizeBounds(raw) {
   return out;
 }
 
-// Integer score range a given total can produce between two percentages.
+// Score range a total can produce between two percentages.
 const scoreRange = (total, loPct, hiPct) => [
   Math.ceil((total * loPct) / 100),
   Math.floor((total * hiPct) / 100),
 ];
 
-// Totals in the range that can express the score percentage as a whole
-// number. Empty means the requested bounds cannot be met by any total.
+// Totals that can hit the percentage exactly. Empty means the bounds don't fit.
 function feasibleTotals(bounds) {
   const possible = [];
   for (let t = bounds.totalMin; t <= bounds.totalMax; t++) {
@@ -369,8 +361,7 @@ function feasibleTotals(bounds) {
 const boundsMessage = (b) =>
   `No total in ${b.totalMin}–${b.totalMax} can land in ${b.scoreMin}–${b.scoreMax}%. Widen the bounds.`;
 
-// The settings alphabet has no 0/2/l/v; the site rewrites those before
-// reading, so a URL typed with the wrong glyph still parses.
+// The site rewrites 0/2/l/v before reading settings, so those typos still parse.
 const normalizeSettings = (s) =>
   String(s ?? "").trim().toLowerCase()
     .replace(/l/g, "1").replace(/0/g, "o").replace(/2/g, "z").replace(/v/g, "u");
@@ -391,10 +382,8 @@ function grabExercise() {
   return liveInfo();
 }
 
-// The app never rewrites the URL, so a bare /exercises/<type> carries no
-// settings segment. Its own debug report does: one field holds
-// "$D$D8$<prefix>/<settings>". Key names are minifier literals that can
-// drift between builds, so match the marker text in the whole report.
+// A bare /exercises/<type> URL has no settings, but the app's debug report
+// does. Key names change between builds, so look for the marker text.
 function liveInfo() {
   try {
     const raw = JSON.stringify(globalThis.TenutoBridge?.getDebugReportObject?.() ?? "");
@@ -407,8 +396,8 @@ function liveInfo() {
 const typeOfPrefix = (prefix) => TYPES.find((t) => t[1] === prefix)?.[0] ?? 0;
 const emptyRecord = () => ({ settings: "", type: 3, correct: 0, total: 0, skipped: 0, time: 0 });
 
-// Pull the settings string + type out of the current URL. Only ever writes
-// when the URL yields something new, so a hand-edited field survives.
+// Read settings and type from the URL, but only overwrite when the URL has
+// something new, so a hand-edited field survives.
 function autoGrab() {
   const info = grabExercise();
   if (!info) return false;
@@ -423,9 +412,7 @@ function autoGrab() {
 }
 
 // State
-// v2 bumped the defaults (spoof on, Advanced at the time), so the old key is
-// only read for migration. Simple is the default now; viewTouched records
-// whether a stored Advanced choice was actually picked.
+// Old saves defaulted to advanced; only restore a view the user actually chose.
 const LS_KEY = "mtn-code-studio-v2";
 const LS_KEY_V1 = "mtn-code-studio-v1";
 const state = { name: "", version: 0, records: [emptyRecord()], spoof: true,
@@ -433,11 +420,9 @@ const state = { name: "", version: 0, records: [emptyRecord()], spoof: true,
 let siteDecoder = null;
 let lastGrab = null;
 
-// Filled in by installReportHook once the open sheet is known; refreshReport
-// re-renders it so the numbers track the form. Module scope because save()
-// lives out here too.
+// Set by installReportHook when a report is open; save() calls it to redraw.
 let refreshReport = null;
-// Repaint validation and live-update the code on every edit; set in mount().
+// Repaints validation and updates the code; set in mount().
 let afterSave = null;
 
 function save() {
@@ -446,7 +431,7 @@ function save() {
   if (afterSave) afterSave();
 }
 
-// Debounced so dragging a field doesn't hammer the site's renderer.
+// Don't hammer the site's renderer while dragging a field.
 let refreshTimer = 0;
 function scheduleRefresh() {
   if (!state.spoof || !refreshReport) return;
@@ -465,8 +450,7 @@ function load() {
       version: +s.version || 0,
       records: s.records,
       spoof: s.spoof === undefined ? true : !!s.spoof,
-      // Simple is the default. Only a view the user actually picked is
-      // restored; state written before this flag existed starts Simple.
+      // Only restore a view the user picked; old state starts in simple.
       view: s.viewTouched && s.view === "advanced" ? "advanced" : "simple",
       viewTouched: !!s.viewTouched,
       rand: sanitizeBounds(s.rand),
@@ -483,8 +467,7 @@ const buildPayload = () => {
   return p;
 };
 
-// Everything the form needs to be valid, as field-level entries so the same
-// list can paint the inputs and block encoding. Called on every edit.
+// Field-level checks shared by the input painting and the encoder.
 function formErrors() {
   const list = [];
   if (!state.name.trim()) list.push({ rec: -1, fields: [], message: "Name is required." });
@@ -500,7 +483,7 @@ function formErrors() {
   return list;
 }
 
-// values = [name, version, ...7 fields per record..., canonical code]
+// Values = [name, version, ...7 fields per record..., canonical code]
 function applyDecoded({ values }) {
   const [name, version, ...rest] = values;
   const records = [];
@@ -831,7 +814,7 @@ function mount() {
   const encBtn = el("button", { class: onExercises ? "mtc-b pri" : "mtc-b", type: "button", text: "Encode" });
   const grabBtn = el("button", { class: "mtc-b", type: "button", text: "Grab from page" });
 
-  // Randomize: one split button, bounds in a dropdown.
+  // Randomize split button. Bounds live in the dropdown.
   const randGo = el("button", { class: "mtc-b", type: "button", text: "Randomize",
     title: "Fill in a random score and time inside the bounds" });
   const randCaret = el("button", { class: "mtc-b mtc-caret", type: "button",
@@ -893,7 +876,7 @@ function mount() {
     if (BOUNDS[pair] && (key.endsWith("Min") ? v > state.rand[pair] : v < state.rand[pair])) {
       state.rand[pair] = v;
     }
-    // On commit, show the clamped value that is actually stored.
+    // Show the clamped value that was actually stored.
     syncRandInputs(final ? undefined : key);
     updateRandWarning();
     save();
@@ -941,8 +924,7 @@ function mount() {
   spoofBox.addEventListener("change", () => {
     state.spoof = spoofBox.checked;
     save();
-    // save() schedules a refresh only while spoofing is on; switching it off
-    // should restore the real report immediately if the sheet is open.
+    // Turning spoofing off should put the real report back right away.
     if (!state.spoof && refreshReport) { try { refreshReport(); } catch {} }
   });
   body.append(spoofRow, spoofNote);
@@ -961,7 +943,7 @@ function mount() {
   if (!onExercises) dz.open = true;
   body.append(dz);
 
-  // Footer: the two site hooks the tool relies on.
+  // The two site hooks the panel depends on.
   const codecDot = el("i", { class: "mtc-dot", "data-state": "warn" });
   const codecState = el("b", { id: "mtc-codec-state", text: "checking" });
   const codecItem = el("span", { class: "mtc-env-item" }, [codecDot, "Site codec ", codecState]);
@@ -970,8 +952,7 @@ function mount() {
   const hookItem = el("span", { class: "mtc-env-item" }, [hookDot, "Report hook ", hookState]);
   body.append(el("div", { class: "mtc-env" }, [codecItem, hookItem]));
 
-  // /verify is decode-only: no exercise to spoof, no settings to grab and no
-  // Simple view to offer.
+  // /verify is decode-only, so hide the exercise controls and simple view.
   if (!onExercises) {
     spoofRow.hidden = true; spoofNote.remove(); hookItem.hidden = true;
     seg.hidden = true; grabBtn.hidden = true; randSplit.hidden = true;
@@ -1025,8 +1006,7 @@ function mount() {
       type.value = String(r.type);
       type.addEventListener("change", () => { r.type = +type.value; save(); });
 
-      // r.time stays in seconds — that is what the payload wants; only the
-      // editor splits it into minutes and seconds, with a live preview.
+      // Time stays in seconds for the payload; the form shows minutes and seconds.
       const total = Math.max(0, r.time | 0);
       const tMin = el("input", { type: "number", min: "0", step: "1", inputmode: "numeric",
         value: (total / 60) | 0, "aria-label": `Record ${i + 1} time (minutes)` });
@@ -1093,9 +1073,7 @@ function mount() {
     paintValidation();
   }
 
-  // Simple keeps only what the code needs to look plausible at a glance:
-  // name, time, correct, total, and the spoof toggle. Settings and type are
-  // always auto-detected, so they stay in advanced along with the rest.
+  // Simple shows the fields most people need. Settings and type are auto-grabbed.
   function applyView() {
     const simple = state.view === "simple" && onExercises;
     panel.dataset.view = simple ? "simple" : "advanced";
@@ -1118,9 +1096,7 @@ function mount() {
   };
   const syncShared = () => { readShared(); save(); };
 
-  // Single validation+encode path shared by the Encode button, the live
-  // refresh and the progress-report hook, so every reader of the form sees
-  // the same code.
+  // One encode path for the button, live refresh and report hook.
   function encodeCurrent() {
     readShared();
     const bad = formErrors()[0];
@@ -1129,8 +1105,7 @@ function mount() {
     return { payload, code: CODEC.encode(payload) };
   }
 
-  // Paint the same errors the encoder would hit, on every edit, so nothing
-  // needs an Encode click to be called out.
+  // Show errors on every edit, not just after pressing encode.
   function paintValidation() {
     const errors = formErrors();
     const show = touchedForm || attemptedEncode || liveOutput;
@@ -1138,8 +1113,7 @@ function mount() {
     fName.classList.toggle("mtc-bad", show && !!nameBad);
     if (show && nameBad) fName.setAttribute("aria-invalid", "true");
     else fName.removeAttribute("aria-invalid");
-    // The paragraph is always present and empty regions take no space, so
-    // adding text is announced by role="status" instead of a hidden node.
+    // Always present so status text is announced as it appears.
     nameErr.textContent = show && nameBad ? nameBad.message : "";
 
     recWrap.querySelectorAll(".mtc-rec").forEach((recEl, i) => {
@@ -1154,8 +1128,7 @@ function mount() {
       const line = recEl.querySelector(".mtc-inline-err");
       if (line) {
         const first = show ? recErrors[0] : null;
-        // Simple hides settings and type; say where they went rather than
-        // leaving an error that points at nothing visible.
+        // In simple view, explain where the hidden setting check went.
         const hiddenField = first && panel.dataset.view === "simple" &&
           first.fields.some((f) => f === "settings" || f === "type");
         line.textContent = first
@@ -1213,15 +1186,12 @@ function mount() {
     siteStatus(code, check);
   }
 
-  // After the first code exists, later edits re-encode on their own. Invalid
-  // input keeps the last good code but says exactly why it stopped tracking,
-  // so the panel never looks current when it isn't.
+  // After the first code, edits re-encode. Bad input keeps the old code but says why.
   let liveTimer = 0;
   function scheduleLive(errors) {
     if (!liveOutput) return;
     clearTimeout(liveTimer);
-    // Bad input is called out at once; a valid edit can wait a beat so
-    // typing doesn't re-encode on every keystroke.
+    // Show bad input immediately; wait a beat before re-encoding good input.
     const bad = (errors || formErrors())[0];
     if (bad) { markStale(bad.message); return; }
     liveTimer = setTimeout(liveUpdate, 70);
@@ -1231,7 +1201,7 @@ function mount() {
     const { bad, payload, code } = encodeCurrent();
     if (bad) { markStale(bad); return; }
     const check = writeOutput(payload, code);
-    // Refresh a decoder verdict, but leave a "Randomized…" message alone.
+    // Refresh the decoder verdict, but don't overwrite a randomize message.
     if (/decoder/.test(status.textContent)) siteStatus(code, check);
   }
 
@@ -1240,9 +1210,8 @@ function mount() {
   };
 
   // Progress-report spoof
-  // Every report — the sheet, Print, Copy Link and Copy Code — comes from one
-  // method whose source contains "Exercise Information". Wrapping it runs our
-  // values through the site's renderer, so every copy agrees.
+  // The sheet, print, copy link and copy code all come from one method. Wrap
+  // it and every copy uses our values.
   function spoofReport(rep) {
     if (!rep) return rep;
     if (!state.spoof) return rep;
@@ -1274,8 +1243,7 @@ function mount() {
     const wrap = (obj) => {
       if (!obj || (typeof obj !== "object" && typeof obj !== "function")) return false;
       for (const k of Object.getOwnPropertyNames(obj)) {
-        // `String(classCtor)` spans the whole class body, so a class's
-        // own `constructor` matches the marker too — skip it.
+        // A class's constructor also matches the marker text; skip it.
         if (k === "constructor") continue;
         const d = Object.getOwnPropertyDescriptor(obj, k);
         if (typeof d?.value !== "function" || d.value.length !== 2) continue;
@@ -1303,9 +1271,7 @@ function mount() {
     return false;
   }
 
-  // Live report refresh
-  // The sheet's update() cannot be named directly. We wrap the request method
-  // that receives the sheet, then find the zero-arg method that calls it back.
+  // Live report refresh: wrap the request method, then find update() through it.
   let sheetRef = null, requestKey = null, updateFn = null;
 
   function installSheetHook() {
@@ -1353,7 +1319,7 @@ function mount() {
     return updateFn;
   }
 
-  // Called (debounced) from save() so an open report tracks the form.
+  // Debounced from save() so an open report follows the form.
   refreshReport = () => {
     const fn = reportUpdate();
     if (fn && sheetRef) fn.call(sheetRef);
@@ -1378,9 +1344,7 @@ function mount() {
       return;
     }
 
-    // A code can pass its checksum and still hold a record this form would
-    // not encode (e.g. correct > total), so the loaded values are validated
-    // immediately rather than waiting for an Encode click.
+    // Decoded codes can hold values the form wouldn't encode, so validate on load.
     touchedForm = true;
     applyDecoded(used);
     fName.value = state.name;
@@ -1415,8 +1379,7 @@ function mount() {
     const b = state.rand;
     const totals = feasibleTotals(b);
     if (!totals.length) {
-      // Refuse rather than write a score the user ruled out. The menu shows
-      // the same warning next to the bounds that need widening.
+      // Don't write a score outside the bounds. The menu shows which bound to widen.
       updateRandWarning();
       setStatus(status, "mtc-warn", `Can't randomize. ${boundsMessage(b)}`);
       return;
@@ -1472,13 +1435,11 @@ function mount() {
     closeRand();
   }, true);
 
-  // Tabbing out of the menu closes it, so focus can never wander onto the
-  // page while a fixed panel is still floating open.
+  // Close the bounds menu when focus leaves it.
   randPop.addEventListener("focusout", (e) => {
     if (randPop.hidden) return;
     if (e.relatedTarget && randPop.contains(e.relatedTarget)) return;
-    // Let a click on the menu's own button land first (Safari does not focus
-    // buttons on mousedown), then close if focus really left.
+    // Let the menu's own click land before closing.
     setTimeout(() => {
       if (!randPop.hidden && !randPop.contains(document.activeElement)) closeRand();
     }, 0);
@@ -1502,7 +1463,7 @@ function mount() {
     }
   }
 
-  /* --- window: open, close, drag --- */
+  /* Window: open, close, drag */
   const POS_KEY = "mtn-code-studio-pos";
   let savedPos = null;
   try { savedPos = JSON.parse(localStorage.getItem(POS_KEY) || "null"); } catch {}
@@ -1527,9 +1488,7 @@ function mount() {
     savedPos = place(savedPos.x, savedPos.y);
   };
 
-  // The panel is fixed over the page and the site's progress report sits in
-  // the same corner, so the header doubles as a drag handle. The position is
-  // remembered between visits.
+  // The header drags the panel, and the position is remembered.
   let drag = null;
   head.addEventListener("pointerdown", (e) => {
     closeRand();
@@ -1581,8 +1540,7 @@ function mount() {
       openBtn.hidden = true;
       openBtn.setAttribute("aria-expanded", "true");
       restorePos();
-      // The app often rewrites the URL to include the settings string after it
-      // boots, so re-read on open rather than only at load.
+      // The app adds settings to the URL after boot, so re-read when opening.
       if (autoGrab()) renderRecords();
       fName.focus();
       return;
@@ -1596,9 +1554,7 @@ function mount() {
   openBtn.addEventListener("click", () => setOpen(true));
   closeBtn.addEventListener("click", () => setOpen(false));
 
-  // The exercise binds keydown on `document`, so digits typed into our fields
-  // are answered as if by the player. Intercept on `window` in the capture
-  // phase — that runs before the document listener, which then never fires.
+  // The exercise listens for keys on document, so swallow ours before it sees them.
   const swallow = (e) => {
     if (panel.hidden || !root.contains(e.target)) return;
     if (e.key === "Escape") {
@@ -1612,7 +1568,7 @@ function mount() {
   };
   for (const type of ["keydown", "keypress", "keyup"]) window.addEventListener(type, swallow, true);
 
-  /* --- wiring --- */
+  /* Wiring */
   fName.addEventListener("input", syncShared);
   fVer.addEventListener("input", syncShared);
   randGo.addEventListener("click", () => { closeRand(); doRandomize(); });
@@ -1641,9 +1597,8 @@ function mount() {
     setStatus(status, "mtc-ok", `Picked up the ${t ? t[1] : r.type} settings.`);
   });
 
-  /* --- boot --- */
-  // Restored state was written by someone who had already been using the
-  // form; show its problems now. A fresh panel stays quiet until touched.
+  /* Boot */
+  // Show errors in restored state; a fresh panel stays quiet until touched.
   if (load()) touchedForm = true;
   const grabbed = autoGrab();
   fName.value = state.name;
@@ -1652,8 +1607,7 @@ function mount() {
   renderRecords();
   save();
 
-  // The report builder only exists once tenuto.js has run, and the site
-  // renames it between builds — poll until the source-string probe finds it.
+  // tenuto.js loads after us and renames things between builds, so poll for it.
   let hookTries = 0;
   const tryHook = () => {
     const key = installReportHook();
@@ -1665,9 +1619,7 @@ function mount() {
   };
   if (onExercises) setTimeout(tryHook, 250);
 
-  // The site's bridge and namespace are defined by scripts that load after
-  // document-start, so on a bare /exercises/<type> URL the live settings may
-  // not be readable yet. Keep asking for a few seconds.
+  // On a bare /exercises/<type> URL, settings may not exist yet; retry for a bit.
   if (!grabbed) {
     let tries = 0;
     const retryGrab = () => {
@@ -1684,8 +1636,7 @@ function mount() {
     ta.value = hashCode;
   }
 
-  // Probe the site's decoder before decoding the /verify hash, so the result
-  // says which decoder actually answered.
+  // Probe before decoding so the footer says which decoder answered.
   setTimeout(() => {
     let probe = null;
     try { probe = CODEC.encode(PROBE); } catch {}
@@ -1701,7 +1652,7 @@ else mount();
 })();
 
 
-// The Rhythm Trainer: rewrite the score block of the outgoing results email.
+// Rhythm Trainer: swap the score block in the outgoing email request.
 (function () {
   "use strict";
 
@@ -1737,7 +1688,7 @@ else mount();
     try {
       localStorage.setItem(STORE_KEY, JSON.stringify(state));
     } catch (_) {
-      /* Storage can be unavailable in private modes. */
+      /* Storage can be unavailable in private mode. */
     }
   }
 
@@ -1783,9 +1734,8 @@ else mount();
   let originalGlobals = null;
   const SNAPSHOT_KEYS = ["_98", "_a8", "_b8", "_B8", "_y8", "_z8", "_A8"];
 
-  // The email room builds its POST from globals at SEND time. Rewriting the
-  // request as well means the spoof holds even if the game has already reset
-  // those globals, or if the panel was armed from the main menu.
+  // The site builds the POST from globals at send time. Rewriting the request
+  // too means arming from the menu still works.
   function rewriteEmailBody(body) {
     if (!armed || typeof body !== "string") return body;
     const leadingQuestion = body.charAt(0) === "?";
@@ -1818,7 +1768,7 @@ else mount();
           outgoing = rewriteEmailBody(body);
         }
       } catch (_) {
-        /* Never break the site's request if the rewrite fails. */
+        /* Don't break the site's request if the rewrite fails. */
       }
       return send.call(this, outgoing);
     };
@@ -2213,9 +2163,7 @@ else mount();
     state.minutes = values.minutes;
     saveState(state);
 
-    // Update the live game object too, so an open Email Results screen shows
-    // the spoofed score immediately. Keep the pre-arm values so Disarm can put
-    // the real report back if the user changes their mind.
+    // Update an open report too, and keep the old values for disarm.
     const g = gameGlobal();
     if (g && typeof g._98 !== "undefined") {
       if (!originalGlobals || originalGlobals.game !== g) {
@@ -2272,7 +2220,7 @@ else mount();
   applyButton.addEventListener("click", arm);
   disarmButton.addEventListener("click", () => disarm(false));
 
-  // Keep the game's global key handlers out of the form fields.
+  // Keep the game's key handlers out of the form fields.
   panel.addEventListener("keydown", (event) => event.stopPropagation());
   panel.addEventListener("keypress", (event) => event.stopPropagation());
   panel.addEventListener("keyup", (event) => event.stopPropagation());

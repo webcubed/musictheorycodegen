@@ -1,4 +1,4 @@
-// The Rhythm Trainer: rewrite the score block of the outgoing results email.
+// Rhythm Trainer: swap the score block in the outgoing email request.
 (function () {
   "use strict";
 
@@ -34,7 +34,7 @@
     try {
       localStorage.setItem(STORE_KEY, JSON.stringify(state));
     } catch (_) {
-      /* Storage can be unavailable in private modes. */
+      /* Storage can be unavailable in private mode. */
     }
   }
 
@@ -80,9 +80,8 @@
   let originalGlobals = null;
   const SNAPSHOT_KEYS = ["_98", "_a8", "_b8", "_B8", "_y8", "_z8", "_A8"];
 
-  // The email room builds its POST from globals at SEND time. Rewriting the
-  // request as well means the spoof holds even if the game has already reset
-  // those globals, or if the panel was armed from the main menu.
+  // The site builds the POST from globals at send time. Rewriting the request
+  // too means arming from the menu still works.
   function rewriteEmailBody(body) {
     if (!armed || typeof body !== "string") return body;
     const leadingQuestion = body.charAt(0) === "?";
@@ -115,7 +114,7 @@
           outgoing = rewriteEmailBody(body);
         }
       } catch (_) {
-        /* Never break the site's request if the rewrite fails. */
+        /* Don't break the site's request if the rewrite fails. */
       }
       return send.call(this, outgoing);
     };
@@ -510,9 +509,7 @@
     state.minutes = values.minutes;
     saveState(state);
 
-    // Update the live game object too, so an open Email Results screen shows
-    // the spoofed score immediately. Keep the pre-arm values so Disarm can put
-    // the real report back if the user changes their mind.
+    // Update an open report too, and keep the old values for disarm.
     const g = gameGlobal();
     if (g && typeof g._98 !== "undefined") {
       if (!originalGlobals || originalGlobals.game !== g) {
@@ -569,7 +566,7 @@
   applyButton.addEventListener("click", arm);
   disarmButton.addEventListener("click", () => disarm(false));
 
-  // Keep the game's global key handlers out of the form fields.
+  // Keep the game's key handlers out of the form fields.
   panel.addEventListener("keydown", (event) => event.stopPropagation());
   panel.addEventListener("keypress", (event) => event.stopPropagation());
   panel.addEventListener("keyup", (event) => event.stopPropagation());

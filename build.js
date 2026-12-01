@@ -1,4 +1,4 @@
-// Build the installable userscript from the two site modules and the extracted codec.
+// Build the userscript from the two site modules and the codec.
 const fs = require("fs");
 const path = require("path");
 

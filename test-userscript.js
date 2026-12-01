@@ -1,4 +1,4 @@
-// Runs the same assertions as test.js against the CODEC embedded in the built userscript.
+// Run test.js assertions against the codec in the built userscript.
 const fs = require("fs");
 const path = require("path");
 
@@ -46,7 +46,7 @@ const p4 = p1.slice();
 p4[7] = 5;
 eq(CODEC.decode(CODEC.encode(p4)).ok, false, "non-zero constant rejected");
 
-// the site hook must find a decoder given a probe code
+// The site hook must find a decoder given a probe code
 const probe = CODEC.encode(["MT Probe", 0, "3i", 3, 1, 1, 0, 0, 1]);
 eq(CODEC.decode(probe).ok, true, "probe code is valid");
 eq(CODEC.findSiteDecoder(probe), null, "no site namespace in node -> null");
