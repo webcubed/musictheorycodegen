@@ -1,0 +1,1497 @@
+// ==UserScript==
+// @name         Music Practice Toolkit
+// @namespace    urn:webcubed:music-practice-toolkit
+// @version      2.0.0
+// @description  Encode and spoof musictheory.net codes, and set the emailed score in The Rhythm Trainer.
+// @author       webcubed
+// @license      MIT
+// @homepageURL  https://github.com/webcubed/musictheorycodegen
+// @supportURL   https://github.com/webcubed/musictheorycodegen/issues
+// @match        https://www.musictheory.net/exercises/*
+// @match        https://www.musictheory.net/verify*
+// @match        *://www.therhythmtrainer.com/*
+// @match        *://therhythmtrainer.com/*
+// @exclude      *://www.therhythmtrainer.com/RhythmEmailer.php*
+// @exclude      *://therhythmtrainer.com/RhythmEmailer.php*
+// @grant        none
+// @run-at       document-start
+// @noframes
+// ==/UserScript==
+
+(() => {
+"use strict";
+if (!/(^|\.)musictheory\.net$/.test(location.hostname)) return;
+
+// Codec
+// The block between the markers is the site's own encoder/decoder, copied
+// from the tenuto.js served with its exercise pages. It stays minified so
+// the build can keep it byte-for-byte identical to the site's copy.
+// The wrappers below expose it as plain functions.
+const CODEC = (() => {
+  const t = { $: {}, i: (o) => o, g: Symbol("g"), x: 1, n: 2, r: null };
+  t.$.N$2t = { isFunction: (v) => typeof v === "function", log: () => {} };
+/*__CODEC__*/
+  const G = t.$.N$3st;
+
+  const encode = (payload) => {
+    let i = 0, out = null;
+    G.N$a9((v) => {
+      if (v !== undefined && v !== null) { out = v; return; }
+      return i < payload.length ? payload[i++] : undefined;
+    });
+    return out;
+  };
+
+  // Shared by the built-in class and the hooked site class: the first
+  // no-arg call must return the code, later calls receive decoded values.
+  const run = (fn, code) => {
+    const vals = [];
+    let ok = false;
+    try {
+      ok = fn((v) => {
+        if (v === undefined) return code;
+        vals.push(v);
+        return v;
+      }) === true;
+    } catch { ok = false; }
+    return {
+      ok,
+      values: ok ? vals.slice(0, -1) : [],
+      canonical: ok ? vals[vals.length - 1] : null,
+    };
+  };
+
+  const decode = (code) => run(G.N$s9.bind(G), code);
+
+  // Locate the site's own decoder under globalThis[Symbol.for("__N$$__")].
+  // The class key differs per build (N$3st on /exercises, N$jst on /verify)
+  // but the statics are always N$s9/N$a9/N$L2/N$f9 — probe by behaviour
+  // rather than trusting a name that a rebuild could change.
+  const findSiteDecoder = (probe) => {
+    const root = globalThis[Symbol.for("__N$$__")]?.$;
+    if (!root) return null;
+    const fns = [];
+    for (const k of [...Object.keys(root), ...Object.getOwnPropertySymbols(root)]) {
+      const V = root[k];
+      if (typeof V !== "function") continue;
+      if (typeof V.N$s9 === "function") { fns.push(V.N$s9.bind(V)); continue; }
+      let names = [];
+      try { names = Object.getOwnPropertyNames(V).filter((n) => typeof V[n] === "function"); } catch {}
+      if (names.length === 4) for (const n of names) fns.push(V[n].bind(V));
+    }
+    for (const fn of fns) {
+      let calls = 0, ret;
+      // Hand out a valid code once, then undefined: decode answers `true`,
+      // every other candidate stays bounded (encode stops after the first
+      // undefined, checksum/hash return a non-boolean, anything else throws
+      // and is caught).
+      try { ret = fn(() => (++calls === 1 ? probe : undefined)); } catch { continue; }
+      if (ret === true && calls > 1) return fn;
+    }
+    return null;
+  };
+
+  return { encode, decode, run, findSiteDecoder };
+})();
+
+// End codec
+
+// Exercise metadata
+const SETTINGS_ALPHABET = "ybndrfg8ejkmcpqxot1uwisza345h769";
+const TYPES = [
+  [1, "note"], [2, "keysig"], [3, "interval"], [4, "generic-interval"], [5, "chord"],
+  [6, "keyboard"], [7, "keyboard-reverse"], [8, "keyboard-interval"], [9, "keyboard-chord"],
+  [10, "fretboard"], [11, "ear-interval"], [12, "ear-scale"], [13, "ear-chord"],
+  [14, "fretboard-interval"], [15, "ear-note"], [16, "fretboard-chord"], [17, "note-construction"],
+  [18, "interval-construction"], [19, "chord-construction"], [20, "ear-keyboard"],
+  [21, "keysig-construction"], [22, "scale-construction"], [23, "scale"], [24, "keyboard-scale"],
+  [25, "fretboard-scale"],
+];
+const PROBE = ["MT Probe", 0, "3i", 3, 1, 1, 0, 0, 1];
+
+// Randomize bounds: [lowest, highest, fallback]. Time bounds are minutes.
+const BOUNDS = {
+  totalMin: [1, 999, 5], totalMax: [1, 999, 40],
+  scoreMin: [0, 100, 70], scoreMax: [0, 100, 100],
+  timeMin: [0, 600, 1], timeMax: [0, 600, 10],
+  skipMax: [0, 999, 3],
+};
+const BOUND_LABELS = {
+  totalMin: "Total minimum", totalMax: "Total maximum",
+  scoreMin: "Score minimum, percent", scoreMax: "Score maximum, percent",
+  timeMin: "Time minimum, minutes", timeMax: "Time maximum, minutes",
+  skipMax: "Skipped maximum",
+};
+const defaultBounds = () =>
+  Object.fromEntries(Object.entries(BOUNDS).map(([key, spec]) => [key, spec[2]]));
+
+const randInt = (lo, hi) => lo + Math.floor(Math.random() * (hi - lo + 1));
+
+const clampInt = (v, lo, hi, fallback) => {
+  const n = Math.round(+v);
+  return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : fallback;
+};
+
+function sanitizeBounds(raw) {
+  const out = defaultBounds();
+  if (!raw || typeof raw !== "object") return out;
+  for (const [key, [lo, hi, fallback]] of Object.entries(BOUNDS)) {
+    out[key] = clampInt(raw[key], lo, hi, fallback);
+  }
+  for (const p of ["total", "score", "time"]) {
+    const lo = p + "Min", hi = p + "Max";
+    if (out[lo] > out[hi]) [out[lo], out[hi]] = [out[hi], out[lo]];
+  }
+  return out;
+}
+
+// Integer score range a given total can produce between two percentages.
+const scoreRange = (total, loPct, hiPct) => [
+  Math.ceil((total * loPct) / 100),
+  Math.floor((total * hiPct) / 100),
+];
+
+// Totals in the range that can express the score percentage as a whole
+// number. Empty means the requested bounds cannot be met by any total.
+function feasibleTotals(bounds) {
+  const possible = [];
+  for (let t = bounds.totalMin; t <= bounds.totalMax; t++) {
+    const [lo, hi] = scoreRange(t, bounds.scoreMin, bounds.scoreMax);
+    if (lo <= hi) possible.push(t);
+  }
+  return possible;
+}
+
+const boundsMessage = (b) =>
+  `No total in ${b.totalMin}–${b.totalMax} can land in ${b.scoreMin}–${b.scoreMax}%. Widen the bounds.`;
+
+// The settings alphabet has no 0/2/l/v; the site rewrites those before
+// reading, so a URL typed with the wrong glyph still parses.
+const normalizeSettings = (s) =>
+  String(s ?? "").trim().toLowerCase()
+    .replace(/l/g, "1").replace(/0/g, "o").replace(/2/g, "z").replace(/v/g, "u");
+
+const settingsValid = (s) => s.length > 0 && [...s].every((c) => SETTINGS_ALPHABET.includes(c));
+
+function grabExercise() {
+  try {
+    const info = globalThis.TenutoBridge?.getRegistryInfo?.(location.href);
+    if (info?.options) return { prefix: info.prefix, settings: info.options };
+  } catch { /* fall through to the URL */ }
+  const seg = location.pathname.split("/").filter(Boolean);
+  if (seg[0] === "exercises" && seg.length >= 3) {
+    let last = seg[seg.length - 1];
+    try { last = decodeURIComponent(last); } catch {}
+    return { prefix: seg[1], settings: last };
+  }
+  return liveInfo();
+}
+
+// The app never rewrites the URL, so a bare /exercises/<type> carries no
+// settings segment. Its own debug report does: one field holds
+// "$D$D8$<prefix>/<settings>". Key names are minifier literals that can
+// drift between builds, so match the marker text in the whole report.
+function liveInfo() {
+  try {
+    const raw = JSON.stringify(globalThis.TenutoBridge?.getDebugReportObject?.() ?? "");
+    const m = /\$D\$D8\$([^/"\s\\]+)\/([0-9a-z]*)/.exec(raw);
+    if (m) return { prefix: m[1], settings: m[2] };
+  } catch { /* no bridge, no live info */ }
+  return null;
+}
+
+const typeOfPrefix = (prefix) => TYPES.find((t) => t[1] === prefix)?.[0] ?? 0;
+const emptyRecord = () => ({ settings: "", type: 3, correct: 0, total: 0, skipped: 0, time: 0 });
+
+// Pull the settings string + type out of the current URL. Only ever writes
+// when the URL yields something new, so a hand-edited field survives.
+function autoGrab() {
+  const info = grabExercise();
+  if (!info) return false;
+  const settings = normalizeSettings(info.settings);
+  if (!settings || settings === lastGrab) return false;
+  lastGrab = settings;
+  state.records[0].settings = settings;
+  const t = typeOfPrefix(info.prefix);
+  if (t) state.records[0].type = t;
+  save();
+  return true;
+}
+
+// State
+// v2 bumped the defaults (spoof on, Advanced at the time), so the old key is
+// only read for migration. Simple is the default now; viewTouched records
+// whether a stored Advanced choice was actually picked.
+const LS_KEY = "mtn-code-studio-v2";
+const LS_KEY_V1 = "mtn-code-studio-v1";
+const state = { name: "", version: 0, records: [emptyRecord()], spoof: true,
+  view: "simple", viewTouched: false, rand: defaultBounds() };
+let siteDecoder = null;
+let lastGrab = null;
+
+// Filled in by installReportHook once the open sheet is known; refreshReport
+// re-renders it so the numbers track the form. Module scope because save()
+// lives out here too.
+let refreshReport = null;
+// Repaint validation and live-update the code on every edit; set in mount().
+let afterSave = null;
+
+function save() {
+  try { localStorage.setItem(LS_KEY, JSON.stringify(state)); } catch {}
+  scheduleRefresh();
+  if (afterSave) afterSave();
+}
+
+// Debounced so dragging a field doesn't hammer the site's renderer.
+let refreshTimer = 0;
+function scheduleRefresh() {
+  if (!state.spoof || !refreshReport) return;
+  clearTimeout(refreshTimer);
+  refreshTimer = setTimeout(() => { try { refreshReport(); } catch {} }, 100);
+}
+
+function load() {
+  const read = (key) => {
+    try { return JSON.parse(localStorage.getItem(key) || "null"); } catch { return null; }
+  };
+  const s = read(LS_KEY) || read(LS_KEY_V1);
+  if (s && typeof s.name === "string" && Array.isArray(s.records) && s.records.length) {
+    Object.assign(state, {
+      name: s.name,
+      version: +s.version || 0,
+      records: s.records,
+      spoof: s.spoof === undefined ? true : !!s.spoof,
+      // Simple is the default. Only a view the user actually picked is
+      // restored; state written before this flag existed starts Simple.
+      view: s.viewTouched && s.view === "advanced" ? "advanced" : "simple",
+      viewTouched: !!s.viewTouched,
+      rand: sanitizeBounds(s.rand),
+    });
+    return true;
+  }
+  return false;
+}
+
+const buildPayload = () => {
+  const p = [state.name, +state.version || 0];
+  for (const r of state.records)
+    p.push(r.settings, r.type | 0, r.correct | 0, r.total | 0, r.skipped | 0, 0, r.time | 0);
+  return p;
+};
+
+// Everything the form needs to be valid, as field-level entries so the same
+// list can paint the inputs and block encoding. Called on every edit.
+function formErrors() {
+  const list = [];
+  if (!state.name.trim()) list.push({ rec: -1, fields: [], message: "Name is required." });
+  state.records.forEach((r, i) => {
+    if (!settingsValid(r.settings))
+      list.push({ rec: i, fields: ["settings"], message: `Record ${i + 1}: that settings string isn't valid.` });
+    if (!TYPES.some((t) => t[0] === r.type))
+      list.push({ rec: i, fields: ["type"], message: `Record ${i + 1}: pick a valid exercise type.` });
+    if (r.correct > r.total)
+      list.push({ rec: i, fields: ["correct", "total"],
+        message: `Record ${i + 1}: correct (${r.correct}) is more than total (${r.total}).` });
+  });
+  return list;
+}
+
+// values = [name, version, ...7 fields per record..., canonical code]
+function applyDecoded({ values }) {
+  const [name, version, ...rest] = values;
+  const records = [];
+  for (let i = 0; i + 6 < rest.length; i += 7) {
+    const [settings, type, correct, total, skipped, , time] = rest.slice(i, i + 7);
+    records.push({ settings, type, correct, total, skipped, time });
+  }
+  state.name = name;
+  state.version = +version || 0;
+  state.records = records.length ? records : [emptyRecord()];
+}
+
+const fmtTime = (s) => {
+  s = Math.max(0, s | 0);
+  const pad = (n) => String(n).padStart(2, "0");
+  const h = (s / 3600) | 0, m = ((s % 3600) / 60) | 0, q = s % 60;
+  return h ? `${h}:${pad(m)}:${pad(q)}` : `${m}:${pad(q)}`;
+};
+
+const verifyUrl = (code) => "https://www.musictheory.net/verify#" + code.replace(/-/g, "");
+
+const prefersReducedMotion = () =>
+  matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+// UI
+const css = `
+.mtc{
+  --ink:#202020;--muted:#5c5c5c;--faint:#6b6b6b;--line:#d0d0d0;--line2:#d0d0d0;
+  --surface:#fff;--panel:#f4f4f4;--sunken:#f7f7f7;--hover2:#b0b0b0;
+  --accent:#0a6cd6;--accent-soft:rgba(10,108,214,.08);
+  --primary1:#3f4a62;--primary2:#202b43;--primary-hover1:#46536f;--primary-hover2:#26324d;
+  --primary-line:#1b2335;
+  --ok:#1c7a3c;--warn:#8a5a00;--err:#b42318;
+  --ring:rgba(10,108,214,.16);--ring-strong:rgba(10,108,214,.45);--err-ring:rgba(180,35,24,.13);
+  --ok-dot:#2f9e52;--warn-dot:#c58a00;--off-dot:#c0392b;
+  --knob:0 1px 2px rgba(0,0,0,.35);
+  --shadow:0 2px 8px rgba(0,0,0,.5);
+  --bevel:inset 0 1px 0 rgba(255,255,255,.85);
+  --btn-bg:linear-gradient(#fcfcfc,#ececec);--btn-hover:linear-gradient(#fff,#f3f3f3);
+  --btn-active:linear-gradient(#ececec,#dcdcdc);--titlebar:linear-gradient(#fff,#f7f7f7);
+  --toggle-off:#e4e4e4;--toggle-on:#0a6cd6;--toggle-border:#0a63c4;
+  color-scheme:light;
+  position:fixed;right:16px;bottom:16px;z-index:2147483646;
+  font:13px/1.45 system-ui,Helvetica,Roboto,Arial,sans-serif;
+  color:var(--ink);-webkit-font-smoothing:antialiased;cursor:default}
+@media (prefers-color-scheme:dark){
+  .mtc{
+    --ink:#f0f0f0;--muted:#b4b4b4;--faint:#a0a0a0;--line:#444;--line2:#5a5a5a;
+    --surface:#303030;--panel:#252525;--sunken:#2b2b2b;--hover2:#6a6a6a;
+    --accent:#6aa9ff;--accent-soft:rgba(106,169,255,.12);
+    --primary1:#2e56a8;--primary2:#183a7a;--primary-hover1:#3864bb;--primary-hover2:#1f478f;
+    --primary-line:#10254e;
+    --ok:#7fd39a;--warn:#e9bd6b;--err:#ff9b91;
+    --ring:rgba(106,169,255,.22);--ring-strong:rgba(106,169,255,.55);--err-ring:rgba(255,155,145,.2);
+    --ok-dot:#4fc074;--warn-dot:#e0a83a;--off-dot:#ef6a5a;
+    --knob:0 1px 3px rgba(0,0,0,.6);
+    --shadow:0 3px 10px rgba(0,0,0,.7);
+    --bevel:inset 0 1px 0 rgba(255,255,255,.09);
+    --btn-bg:linear-gradient(#3a3a3a,#2e2e2e);--btn-hover:linear-gradient(#454545,#353535);
+    --btn-active:linear-gradient(#2b2b2b,#252525);--titlebar:linear-gradient(#343434,#2b2b2b);
+    --toggle-off:#454545;--toggle-on:#0a6cd6;--toggle-border:#0a63c4;
+    color-scheme:dark}
+}
+.mtc *{box-sizing:border-box}
+.mtc [hidden]{display:none!important}
+.mtc :focus-visible{outline:2px solid var(--ring-strong);outline-offset:2px}
+/* Cursors: hand over anything clickable, I-beam over text fields and
+   selectable code. The panel header is the drag handle (grab/grabbing). */
+.mtc button,.mtc a,.mtc summary,.mtc label[for],.mtc select{cursor:pointer}
+.mtc input,.mtc textarea,.mtc-code,.mtc pre{cursor:text}
+.mtc input[type=checkbox]{cursor:pointer}
+.mtc ::placeholder{color:var(--faint);opacity:1}
+.mtc-btn,.mtc-b,.mtc-x,.mtc-seg button,.mtc-rm,.mtc-add{
+  transition:background-color .16s ease,border-color .16s ease,color .16s ease,box-shadow .16s ease}
+
+.mtc-btn{display:inline-flex;align-items:center;gap:7px;height:34px;padding:0 13px 0 11px;
+  border:1px solid var(--line2);border-radius:8px;background:var(--btn-bg);color:var(--ink);
+  box-shadow:var(--bevel),0 1px 3px rgba(0,0,0,.2);font:inherit;font-size:12.5px;font-weight:600}
+.mtc-btn:hover{background:var(--btn-hover);border-color:var(--hover2)}
+.mtc-btn:active{background:var(--btn-active);box-shadow:inset 0 1px 2px rgba(0,0,0,.12)}
+.mtc-btn svg{width:11px;height:14px;color:var(--ink);flex:none}
+
+.mtc-panel{position:fixed;right:16px;bottom:16px;width:min(384px,calc(100vw - 24px));
+  max-height:calc(100vh - 80px);max-height:calc(100dvh - 80px);overflow:auto;overscroll-behavior:contain;
+  scrollbar-width:thin;background:var(--panel);border:1px solid var(--line);border-radius:7px;
+  box-shadow:var(--shadow);animation:mtc-panel-in .2s cubic-bezier(.2,.9,.25,1)}
+.mtc-panel.mtc-closing{animation:mtc-panel-out .15s ease-in forwards;pointer-events:none}
+@keyframes mtc-panel-in{from{opacity:0;transform:translateY(8px) scale(.985)}to{opacity:1;transform:none}}
+@keyframes mtc-panel-out{to{opacity:0;transform:translateY(6px) scale(.99)}}
+
+.mtc-head{position:sticky;top:0;z-index:2;display:flex;align-items:center;gap:10px;padding:10px 10px 10px 14px;
+  background:var(--titlebar);border-bottom:1px solid var(--line);border-radius:7px 7px 0 0;
+  cursor:grab;user-select:none;touch-action:none}
+.mtc-head:active{cursor:grabbing}
+.mtc-title{font-size:13px;font-weight:600;white-space:nowrap}
+.mtc-seg{display:inline-flex;gap:2px;margin-left:auto;padding:2px;border:1px solid var(--line);
+  border-radius:6px;background:var(--sunken)}
+.mtc-seg button{height:22px;padding:0 9px;border:1px solid transparent;border-radius:4px;background:none;color:var(--muted);
+  font:inherit;font-size:11.5px;font-weight:500}
+.mtc-seg button:hover{color:var(--ink)}
+.mtc-seg button[aria-pressed=true]{border-color:var(--line2);background:var(--btn-bg);color:var(--ink);
+  box-shadow:var(--bevel),0 0 0 1px rgba(0,0,0,.04)}
+.mtc-x{display:inline-flex;align-items:center;justify-content:center;flex:none;width:26px;height:26px;padding:0;
+  border:0;border-radius:5px;background:none;color:var(--muted)}
+.mtc-x:hover{background:var(--sunken);color:var(--ink)}
+.mtc-x svg{width:11px;height:11px}
+
+.mtc-body{padding:10px 12px 12px}
+.mtc-f{margin-bottom:9px}
+.mtc-f:last-child{margin-bottom:0}
+.mtc label{display:block;margin-bottom:4px;font-size:11.5px;color:var(--muted)}
+.mtc input[type=text],.mtc input[type=number],.mtc select,.mtc textarea{width:100%;min-width:0;height:30px;
+  padding:0 8px;border:1px solid var(--line2);border-radius:6px;background:var(--surface);color:var(--ink);
+  font:inherit;font-size:12.5px;box-shadow:inset 0 1px 2px rgba(0,0,0,.05)}
+.mtc input,.mtc select,.mtc textarea{
+  transition:border-color .16s ease,box-shadow .16s ease,background-color .16s ease,color .16s ease}
+.mtc textarea{height:auto;min-height:62px;padding:7px 8px;font-size:12px;line-height:1.5;resize:vertical}
+.mtc input:hover,.mtc select:hover,.mtc textarea:hover{border-color:var(--hover2)}
+.mtc input:focus,.mtc select:focus,.mtc textarea:focus{outline:none;border-color:var(--accent);
+  box-shadow:0 0 0 3px var(--ring)}
+.mtc input.mtc-bad,.mtc select.mtc-bad{border-color:var(--err);box-shadow:0 0 0 3px var(--err-ring)}
+/* One window-row surface: white card, hairline border, 7px window radius. */
+.mtc-namerow,.mtc-rec,.mtc-out,.mtc-chk,.mtc-dz,.mtc-pop{
+  border:1px solid var(--line);border-radius:7px;background:var(--surface)}
+.mtc-namerow{display:flex;gap:8px;align-items:flex-start;padding:10px}
+.mtc-namefield{flex:1;min-width:0}
+.mtc-verfield{flex:none;width:76px}
+
+.mtc-rec{margin-top:10px;padding:10px}
+.mtc-rec-h{display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin-bottom:8px}
+.mtc-rec-h span{font-size:12px;font-weight:600}
+.mtc-rm{padding:0;border:0;background:none;color:var(--muted);font:inherit;font-size:11px}
+.mtc-rm:hover{color:var(--err)}
+.mtc-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.mtc-grid .mtc-f{margin-bottom:0}
+.mtc-s{grid-column:1/-1}
+.mtc-labelrow{display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin-bottom:4px}
+.mtc-labelrow label{margin:0}
+.mtc-time{display:grid;grid-template-columns:1fr auto 1fr auto;gap:6px;align-items:center}
+.mtc-unit{font-size:10.5px;color:var(--faint)}
+.mtc-timeprev{font:11px/1 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--muted);
+  font-variant-numeric:tabular-nums}
+
+.mtc-b{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:31px;padding:0 12px;
+  border:1px solid var(--line2);border-radius:8px;background:var(--btn-bg);color:var(--ink);
+  box-shadow:var(--bevel),0 1px 0 rgba(0,0,0,.06);font:inherit;font-size:12px;font-weight:500;
+  text-decoration:none;white-space:nowrap}
+.mtc-b:hover{background:var(--btn-hover);border-color:var(--hover2)}
+.mtc-b:active{background:var(--btn-active);box-shadow:inset 0 1px 2px rgba(0,0,0,.14)}
+.mtc-b.pri{background:linear-gradient(var(--primary1),var(--primary2));border-color:var(--primary-line);
+  color:#fff;box-shadow:inset 0 1px 0 rgba(255,255,255,.16),0 1px 0 rgba(0,0,0,.18);font-weight:600}
+.mtc-b.pri:hover{background:linear-gradient(var(--primary-hover1),var(--primary-hover2));border-color:var(--primary-line)}
+.mtc-b.pri:active{background:linear-gradient(var(--primary2),var(--primary1));
+  box-shadow:inset 0 1px 2px rgba(0,0,0,.35)}
+.mtc-b.sm{height:26px;padding:0 9px;font-size:11.5px}
+.mtc-t{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:10px}
+.mtc-t-main{gap:6px}
+.mtc-t-main .mtc-b{padding:0 10px}
+.mtc-t-main .pri{flex:1;min-width:72px}
+.mtc-t .mtc-grow{flex:1;min-width:120px}
+.mtc-add{height:auto;padding:0;border:0;background:none;color:var(--ink);font-size:11.5px;font-weight:600;margin-top:9px}
+.mtc-add:hover{background:none;color:var(--accent);text-decoration:underline}
+
+.mtc-out{margin-top:10px;overflow:hidden;animation:mtc-out-in .18s ease}
+@keyframes mtc-out-in{from{opacity:0;transform:translateY(-3px)}to{opacity:1;transform:none}}
+.mtc-out-body{padding:9px 10px;background:var(--sunken)}
+.mtc-code{display:block;max-height:8.4em;overflow:auto;color:var(--ink);
+  font:11.5px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;word-break:break-all;user-select:all}
+.mtc-out-foot{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:7px 8px;border-top:1px solid var(--line);
+  background:var(--surface)}
+.mtc-spacer{flex:1}
+.mtc-meta{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--muted)}
+
+.mtc-status{margin-top:10px;font-size:11.5px;line-height:1.4;color:var(--muted)}
+.mtc-status:empty{display:none}
+.mtc-ok{color:var(--ok)}
+.mtc-err{color:var(--err)}
+.mtc-warn{color:var(--warn)}
+
+.mtc label.mtc-chk{display:flex;align-items:center;gap:9px;margin:10px 0 0;padding:10px;
+  font-size:12.5px;color:var(--ink)}
+.mtc-switch{position:relative;display:inline-flex;flex:none;width:44px;height:26px}
+.mtc-chk input{appearance:none;-webkit-appearance:none;display:block;width:44px;height:26px;margin:0;
+  border:1px solid var(--line2);border-radius:13px;background:var(--toggle-off);
+  box-shadow:inset 0 1px 2px rgba(0,0,0,.18);transition:background-color .18s ease,border-color .18s ease}
+.mtc-knob{position:absolute;top:3px;left:3px;width:20px;height:20px;border-radius:50%;background:#fff;
+  box-shadow:var(--knob);pointer-events:none;transition:transform .18s ease}
+.mtc-chk input:checked{border-color:var(--toggle-border);background:var(--toggle-on)}
+.mtc-chk input:checked + .mtc-knob{transform:translateX(18px)}
+.mtc-chk input:focus-visible{outline:2px solid var(--ring-strong);outline-offset:2px}
+
+.mtc-dz{margin-top:10px;padding:10px}
+.mtc details.mtc-dz{margin-top:10px}
+.mtc-h{margin:0 0 8px;font-size:12px;font-weight:600;color:var(--ink)}
+.mtc summary.mtc-h{display:flex;align-items:center;gap:8px;margin:0;font-size:12px;font-weight:600;
+  color:var(--ink);list-style:none}
+.mtc summary.mtc-h::-webkit-details-marker{display:none}
+.mtc summary.mtc-h::marker{content:""}
+.mtc summary.mtc-h::after{content:"";width:6px;height:6px;margin-left:auto;margin-right:2px;
+  border-right:1.3px solid var(--muted);border-bottom:1.3px solid var(--muted);
+  transform:rotate(45deg);transition:transform .15s ease}
+.mtc-dz[open] summary.mtc-h::after{transform:rotate(-135deg)}
+.mtc-dz > textarea{margin-top:8px}
+.mtc-dz > .mtc-t{margin-top:8px}
+.mtc-note{margin:6px 0 0;font-size:11px;line-height:1.45;color:var(--faint)}
+.mtc-stale{color:var(--warn)}
+.mtc-out.stale .mtc-code{color:var(--faint)}
+.mtc details{margin-top:8px}
+.mtc summary{font-size:11.5px;color:var(--muted)}
+.mtc pre{margin:6px 0 0;padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--sunken);
+  font:11px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--muted);
+  white-space:pre-wrap;word-break:break-word}
+
+.mtc-env{display:flex;flex-wrap:wrap;gap:4px 14px;margin-top:14px;padding-top:10px;border-top:1px solid var(--line);
+  font-size:11px;color:var(--faint)}
+.mtc-env-item{display:inline-flex;align-items:center;gap:5px}
+.mtc-env b{font-weight:500;color:var(--muted)}
+.mtc-dot{width:6px;height:6px;flex:none;border-radius:50%;background:var(--line2)}
+.mtc-dot[data-state=on]{background:var(--ok-dot)}
+.mtc-dot[data-state=warn]{background:var(--warn-dot)}
+.mtc-dot[data-state=off]{background:var(--off-dot)}
+
+.mtc-inline-err{margin:0;font-size:11px;line-height:1.4;color:var(--err)}
+.mtc-inline-err:not(:empty){margin-top:6px}
+.mtc-rec.mtc-new{animation:mtc-rec-in .22s cubic-bezier(.2,.9,.25,1)}
+.mtc-rec.mtc-leaving{animation:mtc-rec-out .14s ease-in forwards;pointer-events:none}
+.mtc-rec.mtc-flash input[type=number]{animation:mtc-field-flash .7s ease}
+@keyframes mtc-rec-in{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:none}}
+@keyframes mtc-rec-out{to{opacity:0;transform:translateY(-4px)}}
+@keyframes mtc-field-flash{0%,45%{background-color:var(--accent-soft);border-color:var(--accent)}
+  100%{background-color:var(--surface);border-color:var(--line2)}}
+
+.mtc-split{display:inline-flex;flex:none}
+.mtc-split .mtc-b{padding:0 9px}
+.mtc-split .mtc-b:first-child{border-top-right-radius:0;border-bottom-right-radius:0}
+.mtc-split .mtc-b+.mtc-b{padding:0 6px;border-top-left-radius:0;border-bottom-left-radius:0;border-left:0}
+.mtc-split .mtc-b:focus-visible{position:relative;z-index:1}
+.mtc-caret{display:inline-flex;align-items:center;justify-content:center}
+.mtc-caret svg{width:8px;height:5px;color:var(--muted)}
+
+.mtc-pop{position:fixed;z-index:3;width:252px;max-height:calc(100vh - 16px);overflow:auto;
+  overscroll-behavior:contain;padding:10px;background:var(--panel);box-shadow:var(--shadow);
+  animation:mtc-pop-in .16s cubic-bezier(.2,.9,.25,1)}
+.mtc-pop-h{margin:0 0 2px;font-size:12px;font-weight:600;color:var(--ink)}
+.mtc-pop-note{margin:8px 0 0;font-size:10.5px;line-height:1.45;color:var(--faint)}
+.mtc-pop-warn{margin:8px 0 0;font-size:10.5px;line-height:1.45;color:var(--warn)}
+.mtc-pop-row{display:grid;grid-template-columns:58px 1fr 8px 1fr;gap:6px;align-items:center;margin-top:7px}
+.mtc-pop-row.mtc-pop-wide{grid-template-columns:58px 1fr}
+.mtc-pop-label{font-size:11px;color:var(--muted)}
+.mtc-pop-dash{font-size:10px;color:var(--faint);text-align:center}
+.mtc-pop input{height:26px;padding:0 6px;font-size:12px;text-align:center}
+.mtc-pop .mtc-t{margin-top:10px}
+@keyframes mtc-pop-in{from{opacity:0;transform:translateY(4px) scale(.98)}to{opacity:1;transform:none}}
+
+@media (prefers-reduced-motion:reduce){
+  .mtc *,.mtc *::before,.mtc *::after{animation:none!important;transition:none!important}
+}
+`;
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+const icon = (markup) => new DOMParser().parseFromString(markup, "image/svg+xml").documentElement;
+const NOTE_ICON =
+  `<svg xmlns="${SVG_NS}" viewBox="0 0 11 14" aria-hidden="true">` +
+  `<ellipse cx="2.7" cy="11.3" rx="2.4" ry="1.7" transform="rotate(-18 2.7 11.3)" fill="currentColor"/>` +
+  `<path d="M4.6 10.9V1.4c2.5.4 4.2 1.6 4.8 3.5-.9-.8-2.3-1.4-3.5-1.6v7.6z" fill="currentColor"/></svg>`;
+const CLOSE_ICON =
+  `<svg xmlns="${SVG_NS}" viewBox="0 0 12 12" aria-hidden="true">` +
+  `<path d="M2.2 2.2l7.6 7.6M9.8 2.2L2.2 9.8" stroke="currentColor" stroke-width="1.3" ` +
+  `stroke-linecap="round" fill="none"/></svg>`;
+const CARET_ICON =
+  `<svg xmlns="${SVG_NS}" viewBox="0 0 8 5" aria-hidden="true">` +
+  `<path d="M1 1l3 3 3-3" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" ` +
+  `stroke-linejoin="round" fill="none"/></svg>`;
+
+const el = (tag, attrs = {}, children = []) => {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v === false || v == null) continue;
+    if (k === "text") n.textContent = v;
+    else n.setAttribute(k, v === true ? "" : v);
+  }
+  for (const c of [].concat(children)) if (c) n.append(c);
+  return n;
+};
+
+function mount() {
+  document.head.append(el("style", { text: css }));
+
+  const onExercises = location.pathname.startsWith("/exercises/");
+
+  const root = el("div", { class: "mtc" });
+  const openBtn = el("button", {
+    class: "mtc-btn", type: "button", "aria-expanded": "false", "aria-controls": "mtc-panel",
+    title: "Encode and decode musictheory.net codes",
+  }, [icon(NOTE_ICON), el("span", { text: "Code Studio" })]);
+  const panel = el("div", {
+    class: "mtc-panel", id: "mtc-panel", role: "dialog", "aria-label": "Code Studio", hidden: true,
+  });
+
+  const closeBtn = el("button", { class: "mtc-x", type: "button", "aria-label": "Close Code Studio" },
+    [icon(CLOSE_ICON)]);
+  const segBtns = {
+    simple: el("button", { type: "button", "aria-pressed": "false", text: "Simple" }),
+    advanced: el("button", { type: "button", "aria-pressed": "true", text: "Advanced" }),
+  };
+  const seg = el("div", { class: "mtc-seg", role: "group", "aria-label": "Detail level" },
+    [segBtns.simple, segBtns.advanced]);
+  const head = el("div", { class: "mtc-head" }, [
+    el("span", { class: "mtc-title", text: "Code Studio" }), seg, closeBtn,
+  ]);
+  const body = el("div", { class: "mtc-body" });
+
+  const fName = el("input", { id: "mtc-name", type: "text", autocomplete: "off", spellcheck: "false",
+    "aria-describedby": "mtc-name-err" });
+  const nameErr = el("p", { class: "mtc-inline-err", id: "mtc-name-err", role: "status" });
+  const fVer = el("input", { id: "mtc-ver", type: "number", min: "0", step: "1", inputmode: "numeric" });
+  body.append(el("div", { class: "mtc-f mtc-namerow" }, [
+    el("div", { class: "mtc-namefield" }, [
+      el("label", { for: "mtc-name", text: "Name" }), fName, nameErr,
+    ]),
+    el("div", { class: "mtc-verfield adv" }, [el("label", { for: "mtc-ver", text: "Version" }), fVer]),
+  ]));
+
+  const recWrap = el("div");
+  const addBtn = el("button", { class: "mtc-b mtc-add adv", type: "button", text: "Add record" });
+  body.append(recWrap, addBtn);
+
+  const encBtn = el("button", { class: onExercises ? "mtc-b pri" : "mtc-b", type: "button", text: "Encode" });
+  const grabBtn = el("button", { class: "mtc-b", type: "button", text: "Grab from page" });
+
+  // Randomize: one split button, bounds in a dropdown.
+  const randGo = el("button", { class: "mtc-b", type: "button", text: "Randomize",
+    title: "Fill in a random score and time inside the bounds" });
+  const randCaret = el("button", { class: "mtc-b mtc-caret", type: "button",
+    "aria-label": "Randomize bounds", "aria-haspopup": "dialog", "aria-expanded": "false",
+    "aria-controls": "mtc-randpop", title: "Randomize bounds" }, [icon(CARET_ICON)]);
+  const randSplit = el("div", { class: "mtc-split" }, [randGo, randCaret]);
+
+  const randInputs = {};
+  for (const [key, [lo, hi]] of Object.entries(BOUNDS)) {
+    randInputs[key] = el("input", {
+      type: "number", inputmode: "numeric", step: "1", min: lo, max: hi,
+      value: state.rand[key], "aria-label": BOUND_LABELS[key],
+    });
+  }
+  const randWarn = el("p", { class: "mtc-pop-warn", role: "status", hidden: true });
+  const boundRow = (label, minKey, maxKey) => el("div", { class: "mtc-pop-row" }, [
+    el("span", { class: "mtc-pop-label", text: label }),
+    randInputs[minKey], el("span", { class: "mtc-pop-dash", text: "–" }), randInputs[maxKey],
+  ]);
+  const randApply = el("button", { class: "mtc-b pri mtc-grow", type: "button", text: "Randomize" });
+  const randPop = el("div", {
+    class: "mtc-pop", id: "mtc-randpop", role: "dialog", "aria-label": "Randomize bounds", hidden: true,
+  }, [
+    el("div", { class: "mtc-pop-h", text: "Randomize bounds" }),
+    boundRow("Total", "totalMin", "totalMax"),
+    boundRow("Score %", "scoreMin", "scoreMax"),
+    boundRow("Time, min", "timeMin", "timeMax"),
+    el("div", { class: "mtc-pop-row mtc-pop-wide" }, [
+      el("span", { class: "mtc-pop-label", text: "Skipped ≤" }), randInputs.skipMax,
+    ]),
+    randWarn,
+    el("p", { class: "mtc-pop-note",
+      text: "Totals are picked so the score range is reachable, and scores and times stay inside these limits. Settings and type are left alone." }),
+    el("div", { class: "mtc-t" }, [randApply]),
+  ]);
+
+  const syncRandInputs = (skip) => {
+    for (const [key, input] of Object.entries(randInputs)) {
+      if (key !== skip) input.value = String(state.rand[key]);
+    }
+  };
+  const updateRandWarning = () => {
+    const ok = feasibleTotals(state.rand).length > 0;
+    randWarn.hidden = ok;
+    if (ok) {
+      if (/^Can't randomize/.test(status.textContent)) setStatus(status, "", "");
+      return;
+    }
+    randWarn.textContent = boundsMessage(state.rand);
+  };
+  const commitBound = (key, raw, final) => {
+    const [lo, hi] = BOUNDS[key];
+    let v = Math.round(+raw);
+    if (!Number.isFinite(v)) { if (final) syncRandInputs(); return; }
+    if (!final && (v < lo || v > hi)) return;
+    v = Math.min(hi, Math.max(lo, v));
+    state.rand[key] = v;
+    const pair = key.endsWith("Min") ? key.replace(/Min$/, "Max") : key.replace(/Max$/, "Min");
+    if (BOUNDS[pair] && (key.endsWith("Min") ? v > state.rand[pair] : v < state.rand[pair])) {
+      state.rand[pair] = v;
+    }
+    // On commit, show the clamped value that is actually stored.
+    syncRandInputs(final ? undefined : key);
+    updateRandWarning();
+    save();
+  };
+  for (const [key, input] of Object.entries(randInputs)) {
+    input.addEventListener("input", () => commitBound(key, input.value, false));
+    input.addEventListener("change", () => commitBound(key, input.value, true));
+  }
+
+  const out = el("div", { class: "mtc-out", id: "mtc-encout", hidden: true });
+  const codeEl = el("code", { class: "mtc-code" });
+  const staleNote = el("p", { class: "mtc-note mtc-stale", hidden: true });
+  const payloadPre = el("pre");
+  const payloadBox = el("details", {}, [
+    el("summary", { text: "Payload" }),
+    payloadPre,
+    el("p", { class: "mtc-note",
+      text: "Each record's slot 6 is fixed at 0 and never transmitted; the site rejects a code if it isn't." }),
+  ]);
+  let currentCode = "";
+  const copyBtn = el("button", { class: "mtc-b sm", type: "button", text: "Copy" });
+  copyBtn.addEventListener("click", () => copy(currentCode, copyBtn));
+  const verifyLink = el("a", { class: "mtc-b sm", target: "_blank", rel: "noreferrer", text: "Open /verify ↗" });
+  const selfCheck = el("span", { class: "mtc-ok", text: "self-check ✓" });
+  out.append(
+    el("div", { class: "mtc-out-body" }, [codeEl, staleNote, payloadBox]),
+    el("div", { class: "mtc-out-foot" }, [
+      copyBtn, verifyLink, el("span", { class: "mtc-spacer" }), selfCheck,
+    ]),
+  );
+
+  let touchedForm = false, attemptedEncode = false, liveOutput = false;
+  const status = el("div", { class: "mtc-status", role: "status", "aria-live": "polite" });
+  body.append(el("div", { class: "mtc-t mtc-t-main" }, [encBtn, randSplit, grabBtn]), out, status);
+
+  const spoofBox = el("input", { type: "checkbox", id: "mtc-spoof" });
+  const spoofSwitch = el("span", { class: "mtc-switch" },
+    [spoofBox, el("i", { class: "mtc-knob", "aria-hidden": "true" })]);
+  const spoofRow = el("label", {
+    class: "mtc-chk", for: "mtc-spoof",
+    title: "Makes the site's Show Progress Report render this form's name, score, time and code.",
+  }, [spoofSwitch, el("span", { text: "Spoof progress report" })]);
+  const spoofNote = el("p", { class: "mtc-note adv",
+    text: "Local only — it changes the report, not the site's records." });
+  spoofBox.addEventListener("change", () => {
+    state.spoof = spoofBox.checked;
+    save();
+    // save() schedules a refresh only while spoofing is on; switching it off
+    // should restore the real report immediately if the sheet is open.
+    if (!state.spoof && refreshReport) { try { refreshReport(); } catch {} }
+  });
+  body.append(spoofRow, spoofNote);
+
+  const dz = el("details", { class: "mtc-dz adv" });
+  const ta = el("textarea", {
+    spellcheck: "false", "aria-label": "Code to decode",
+    placeholder: "Paste a code, e.g. A-9WXMC-…-Z",
+  });
+  const decBtn = el("button", { class: "mtc-b", type: "button", text: "Decode" });
+  if (!onExercises) decBtn.classList.add("pri");
+  const decOut = el("div", { class: "mtc-out", id: "mtc-decout", hidden: true });
+  const decStatus = el("div", { class: "mtc-status", role: "status", "aria-live": "polite" });
+  dz.append(el("summary", { class: "mtc-h", text: "Decode a code" }), ta,
+    el("div", { class: "mtc-t" }, [decBtn]), decOut, decStatus);
+  if (!onExercises) dz.open = true;
+  body.append(dz);
+
+  // Footer: the two site hooks the tool relies on.
+  const codecDot = el("i", { class: "mtc-dot", "data-state": "warn" });
+  const codecState = el("b", { id: "mtc-codec-state", text: "checking" });
+  const codecItem = el("span", { class: "mtc-env-item" }, [codecDot, "Site codec ", codecState]);
+  const hookDot = el("i", { class: "mtc-dot", "data-state": "warn" });
+  const hookState = el("b", { id: "mtc-hook", text: "probing" });
+  const hookItem = el("span", { class: "mtc-env-item" }, [hookDot, "Report hook ", hookState]);
+  body.append(el("div", { class: "mtc-env" }, [codecItem, hookItem]));
+
+  // /verify is decode-only: no exercise to spoof, no settings to grab and no
+  // Simple view to offer.
+  if (!onExercises) {
+    spoofRow.hidden = true; spoofNote.remove(); hookItem.hidden = true;
+    seg.hidden = true; grabBtn.hidden = true; randSplit.hidden = true;
+    encBtn.classList.add("mtc-grow");
+  }
+
+  panel.append(head, body);
+  root.append(openBtn, panel, randPop);
+  document.documentElement.append(root);
+
+  const setCodec = (text, state, title) => {
+    codecState.textContent = text;
+    codecDot.dataset.state = state;
+    if (title) codecItem.title = title;
+  };
+  const setHook = (text, state, title) => {
+    hookState.textContent = text;
+    hookDot.dataset.state = state;
+    if (title) hookItem.title = title;
+  };
+
+  // Records
+  function field(display, aria, key, value, owner, opts = {}) {
+    const id = `mtc-${key}-${Math.random().toString(36).slice(2, 8)}`;
+    const input = el("input",
+      { id, type: "number", min: "0", step: "1", inputmode: "numeric", value, "aria-label": aria,
+        "data-field": key });
+    input.addEventListener("input", () => {
+      owner[key] = Math.max(0, +input.value || 0);
+      if (opts.onInput) opts.onInput(input);
+      save();
+    });
+    const wrap = el("div", { class: "mtc-f" }, [el("label", { for: id, text: display }), input]);
+    return { input, wrap };
+  }
+
+  function renderRecords(opts = {}) {
+    recWrap.textContent = "";
+
+    state.records.forEach((r, i) => {
+      const setId = `mtc-set-${i}`, typeId = `mtc-type-${i}`, errId = `mtc-rec-err-${i}`;
+      const recErr = el("p", { class: "mtc-inline-err", id: errId, role: "status" });
+      const settings = el("input", { id: setId, type: "text", value: r.settings, spellcheck: "false",
+        autocomplete: "off", "aria-label": `Record ${i + 1} settings string`,
+        "aria-describedby": errId, "data-field": "settings" });
+      settings.addEventListener("input", () => { r.settings = normalizeSettings(settings.value); save(); });
+
+      const type = el("select", { id: typeId, "aria-label": `Record ${i + 1} exercise type`,
+        "aria-describedby": errId, "data-field": "type" });
+      for (const [num, name] of TYPES) type.append(el("option", { value: num, text: `${num} · ${name}` }));
+      type.value = String(r.type);
+      type.addEventListener("change", () => { r.type = +type.value; save(); });
+
+      // r.time stays in seconds — that is what the payload wants; only the
+      // editor splits it into minutes and seconds, with a live preview.
+      const total = Math.max(0, r.time | 0);
+      const tMin = el("input", { type: "number", min: "0", step: "1", inputmode: "numeric",
+        value: (total / 60) | 0, "aria-label": `Record ${i + 1} time (minutes)` });
+      const tSec = el("input", { type: "number", min: "0", step: "1", inputmode: "numeric",
+        value: total % 60, "aria-label": `Record ${i + 1} time (seconds)` });
+      const tHint = el("span", { class: "mtc-timeprev", text: fmtTime(total) });
+      const syncTime = () => {
+        r.time = Math.max(0, +tMin.value || 0) * 60 + Math.max(0, +tSec.value || 0);
+        tHint.textContent = fmtTime(r.time);
+        save();
+      };
+      tMin.addEventListener("input", syncTime);
+      tSec.addEventListener("input", syncTime);
+
+      const rm = el("button", { class: "mtc-rm adv", type: "button", text: "Remove",
+        "aria-label": `Remove record ${i + 1}` });
+      rm.addEventListener("click", () => {
+        if (state.records.length < 2 || recWrap.querySelector(".mtc-leaving")) return;
+        const recEl = recWrap.children[i];
+        if (!recEl) return;
+        recEl.classList.add("mtc-leaving");
+        setTimeout(() => {
+          state.records.splice(i, 1);
+          renderRecords();
+          save();
+        }, prefersReducedMotion() ? 0 : 140);
+      });
+
+      const skipped = field("Skipped", `Record ${i + 1} skipped`, "skipped", r.skipped, r);
+      skipped.wrap.classList.add("adv");
+      skipped.input.setAttribute("aria-describedby", errId);
+
+      const correct = field("Correct", `Record ${i + 1} correct`, "correct", r.correct, r);
+      const totalField = field("Total", `Record ${i + 1} total`, "total", r.total, r);
+      correct.input.setAttribute("aria-describedby", errId);
+      totalField.input.setAttribute("aria-describedby", errId);
+
+      recWrap.append(el("div", {
+        class: "mtc-rec" + (opts.flash ? " mtc-flash" : "") +
+          (opts.newLast && i === state.records.length - 1 ? " mtc-new" : ""),
+      }, [
+        el("div", { class: "mtc-rec-h" }, [
+          el("span", { text: `Record ${i + 1}` }),
+          state.records.length > 1 ? rm : null,
+        ]),
+        el("div", { class: "mtc-grid" }, [
+          el("div", { class: "mtc-f mtc-s adv" }, [el("label", { for: setId, text: "Settings string" }), settings]),
+          el("div", { class: "mtc-f adv" }, [el("label", { for: typeId, text: "Type" }), type]),
+          skipped.wrap,
+          el("div", { class: "mtc-f mtc-s" }, [
+            el("div", { class: "mtc-labelrow" }, [el("label", { text: "Time" }), tHint]),
+            el("div", { class: "mtc-time" }, [
+              tMin, el("span", { class: "mtc-unit", text: "min" }),
+              tSec, el("span", { class: "mtc-unit", text: "sec" }),
+            ]),
+          ]),
+          correct.wrap,
+          totalField.wrap,
+        ]),
+        recErr,
+      ]));
+    });
+    applyView();
+    paintValidation();
+  }
+
+  // Simple keeps only what the code needs to look plausible at a glance:
+  // name, time, correct, total, and the spoof toggle. Settings and type are
+  // always auto-detected, so they stay in advanced along with the rest.
+  function applyView() {
+    const simple = state.view === "simple" && onExercises;
+    panel.dataset.view = simple ? "simple" : "advanced";
+    for (const n of panel.querySelectorAll(".adv")) n.hidden = simple;
+    segBtns.simple.setAttribute("aria-pressed", String(simple));
+    segBtns.advanced.setAttribute("aria-pressed", String(!simple));
+  }
+  const setView = (v) => { state.view = v; state.viewTouched = true; applyView(); save(); };
+  segBtns.simple.addEventListener("click", () => setView("simple"));
+  segBtns.advanced.addEventListener("click", () => setView("advanced"));
+
+  const setStatus = (node, cls, text) => {
+    node.textContent = "";
+    if (text) node.append(el("span", { class: cls || "", text }));
+  };
+
+  const readShared = () => {
+    state.name = fName.value;
+    state.version = Math.max(0, +fVer.value || 0);
+  };
+  const syncShared = () => { readShared(); save(); };
+
+  // Single validation+encode path shared by the Encode button, the live
+  // refresh and the progress-report hook, so every reader of the form sees
+  // the same code.
+  function encodeCurrent() {
+    readShared();
+    const bad = formErrors()[0];
+    if (bad) return { bad: bad.message };
+    const payload = buildPayload();
+    return { payload, code: CODEC.encode(payload) };
+  }
+
+  // Paint the same errors the encoder would hit, on every edit, so nothing
+  // needs an Encode click to be called out.
+  function paintValidation() {
+    const errors = formErrors();
+    const show = touchedForm || attemptedEncode || liveOutput;
+    const nameBad = errors.find((e) => e.rec === -1);
+    fName.classList.toggle("mtc-bad", show && !!nameBad);
+    if (show && nameBad) fName.setAttribute("aria-invalid", "true");
+    else fName.removeAttribute("aria-invalid");
+    // The paragraph is always present and empty regions take no space, so
+    // adding text is announced by role="status" instead of a hidden node.
+    nameErr.textContent = show && nameBad ? nameBad.message : "";
+
+    recWrap.querySelectorAll(".mtc-rec").forEach((recEl, i) => {
+      const recErrors = errors.filter((e) => e.rec === i);
+      const badFields = new Set(recErrors.flatMap((e) => e.fields));
+      for (const input of recEl.querySelectorAll("[data-field]")) {
+        const invalid = show && badFields.has(input.dataset.field);
+        input.classList.toggle("mtc-bad", invalid);
+        if (invalid) input.setAttribute("aria-invalid", "true");
+        else input.removeAttribute("aria-invalid");
+      }
+      const line = recEl.querySelector(".mtc-inline-err");
+      if (line) {
+        const first = show ? recErrors[0] : null;
+        // Simple hides settings and type; say where they went rather than
+        // leaving an error that points at nothing visible.
+        const hiddenField = first && panel.dataset.view === "simple" &&
+          first.fields.some((f) => f === "settings" || f === "type");
+        line.textContent = first
+          ? first.message + (hiddenField ? " Open Advanced to fix it." : "")
+          : "";
+      }
+    });
+    return errors;
+  }
+
+  const focusFirstInvalid = () => {
+    const first = [...panel.querySelectorAll(".mtc-bad")].find((n) => n.offsetParent !== null);
+    if (first) first.focus();
+  };
+
+  function writeOutput(payload, code) {
+    liveOutput = true;
+    currentCode = code;
+    codeEl.textContent = code;
+    verifyLink.href = verifyUrl(code);
+    payloadPre.textContent = JSON.stringify(payload);
+    const check = CODEC.decode(code);
+    selfCheck.textContent = check.ok ? "self-check ✓" : "self-check ✗";
+    selfCheck.className = check.ok ? "mtc-ok" : "mtc-err";
+    out.classList.remove("stale");
+    staleNote.hidden = true;
+    out.hidden = false;
+    return check;
+  }
+
+  function markStale(message) {
+    out.classList.add("stale");
+    staleNote.hidden = false;
+    staleNote.textContent = `Not updating — ${message}`;
+  }
+
+  function siteStatus(code, check) {
+    const site = siteDecoder && CODEC.run(siteDecoder, code);
+    if (!site) setStatus(status, "", "Built-in decoder only — the site's own decoder wasn't found.");
+    else if (site.ok !== check.ok) setStatus(status, "mtc-err", "The two decoders disagree — don't share this code.");
+    else if (site.ok) setStatus(status, "mtc-ok", "The site's own decoder accepts this code.");
+    else setStatus(status, "mtc-err", "The site's own decoder rejects this code too.");
+  }
+
+  function doEncode() {
+    attemptedEncode = true;
+    const { bad, payload, code } = encodeCurrent();
+    paintValidation();
+    if (bad) {
+      setStatus(status, "mtc-err", bad);
+      focusFirstInvalid();
+      return;
+    }
+    const check = writeOutput(payload, code);
+    siteStatus(code, check);
+  }
+
+  // After the first code exists, later edits re-encode on their own. Invalid
+  // input keeps the last good code but says exactly why it stopped tracking,
+  // so the panel never looks current when it isn't.
+  let liveTimer = 0;
+  function scheduleLive(errors) {
+    if (!liveOutput) return;
+    clearTimeout(liveTimer);
+    // Bad input is called out at once; a valid edit can wait a beat so
+    // typing doesn't re-encode on every keystroke.
+    const bad = (errors || formErrors())[0];
+    if (bad) { markStale(bad.message); return; }
+    liveTimer = setTimeout(liveUpdate, 70);
+  }
+  function liveUpdate() {
+    if (!liveOutput) return;
+    const { bad, payload, code } = encodeCurrent();
+    if (bad) { markStale(bad); return; }
+    const check = writeOutput(payload, code);
+    // Refresh a decoder verdict, but leave a "Randomized…" message alone.
+    if (/decoder/.test(status.textContent)) siteStatus(code, check);
+  }
+
+  afterSave = () => {
+    scheduleLive(paintValidation());
+  };
+
+  // Progress-report spoof
+  // Every report — the sheet, Print, Copy Link and Copy Code — comes from one
+  // method whose source contains "Exercise Information". Wrapping it runs our
+  // values through the site's renderer, so every copy agrees.
+  function spoofReport(rep) {
+    if (!rep) return rep;
+    if (!state.spoof) return rep;
+    if (!onExercises) return rep;
+    const { bad, code } = encodeCurrent();
+    if (bad || !code) { setHook("needs a code", "warn", bad || "Encode a code first."); return rep; }
+    const r = state.records[0];
+    const pct = r.total > 0 ? Math.round((100 * r.correct) / r.total) : 0;
+    const score = `${r.correct}/${r.total}, ${pct}%`;
+    const time = fmtTime(r.time);
+    const out = { ...rep, correct: r.correct, total: r.total, percent: `${pct}%`, score, time, elapsed: r.time | 0, code };
+    out.url = verifyUrl(code);
+    if (state.name.trim()) {
+      out.name = state.name.trim();       // report header only; the Name row is the exercise's name
+      const info = (out.sections || []).find((s) => s.title === "Exercise Information");
+      for (const row of (info ? info.rows : [])) {
+        if (row.name === "Score" || row.name === "Total Score") row.value = row.string = score;
+        else if (row.name === "Time" || row.name === "Total Time") row.value = row.string = time;
+      }
+    }
+    setHook("spoofed", "on");
+    return out;
+  }
+
+  function installReportHook() {
+    const ns = globalThis[Symbol.for("__N$$__")]?.$;
+    if (!ns) return false;
+    let hooked = null;
+    const wrap = (obj) => {
+      if (!obj || (typeof obj !== "object" && typeof obj !== "function")) return false;
+      for (const k of Object.getOwnPropertyNames(obj)) {
+        // `String(classCtor)` spans the whole class body, so a class's
+        // own `constructor` matches the marker too — skip it.
+        if (k === "constructor") continue;
+        const d = Object.getOwnPropertyDescriptor(obj, k);
+        if (typeof d?.value !== "function" || d.value.length !== 2) continue;
+        if (!/Exercise Information/.test(String(d.value))) continue;
+        const orig = d.value;
+        try {
+          Object.defineProperty(obj, k, {
+            configurable: true, writable: true,
+            value: function (session, includeSettings) {
+              return spoofReport(orig.call(this, session, includeSettings));
+            },
+          });
+        } catch { return false; }
+        hooked = k;
+        return true;
+      }
+      return false;
+    };
+    for (const v of Object.values(ns)) {
+      if (typeof v === "function") { if (wrap(v.prototype)) return hooked; continue; }
+      if (wrap(v)) return hooked;
+      const p = Object.getPrototypeOf(v);
+      if (p && p !== Object.prototype && wrap(p)) return hooked;
+    }
+    return false;
+  }
+
+  // Live report refresh
+  // The sheet's update() cannot be named directly. We wrap the request method
+  // that receives the sheet, then find the zero-arg method that calls it back.
+  let sheetRef = null, requestKey = null, updateFn = null;
+
+  function installSheetHook() {
+    if (requestKey) return true;
+    const ns = globalThis[Symbol.for("__N$$__")]?.$;
+    if (!ns) return false;
+    const tryObj = (obj) => {
+      if (!obj || (typeof obj !== "object" && typeof obj !== "function")) return false;
+      for (const k of Object.getOwnPropertyNames(obj)) {
+        if (k === "constructor") continue;
+        const d = Object.getOwnPropertyDescriptor(obj, k);
+        if (typeof d?.value !== "function" || d.value.length !== 2) continue;
+        if (!/\.identifier\)/.test(String(d.value))) continue;
+        const orig = d.value;
+        try {
+          Object.defineProperty(obj, k, {
+            configurable: true, writable: true,
+            value: function (sheet, format) { sheetRef = sheet; return orig.call(this, sheet, format); },
+          });
+        } catch { return false; }
+        requestKey = k;
+        return true;
+      }
+      return false;
+    };
+    for (const v of Object.values(ns)) {
+      if (typeof v === "function") { if (tryObj(v.prototype)) return true; continue; }
+      if (tryObj(v)) return true;
+      const p = Object.getPrototypeOf(v);
+      if (p && p !== Object.prototype && tryObj(p)) return true;
+    }
+    return false;
+  }
+
+  function reportUpdate() {
+    if (updateFn) return updateFn;
+    const proto = sheetRef && Object.getPrototypeOf(sheetRef);
+    if (!proto || !requestKey) return null;
+    for (const k of Object.getOwnPropertyNames(proto)) {
+      if (k === "constructor") continue;
+      const d = Object.getOwnPropertyDescriptor(proto, k);
+      if (typeof d?.value !== "function" || d.value.length !== 0) continue;
+      if (String(d.value).includes(requestKey + "(")) { updateFn = d.value; break; }
+    }
+    return updateFn;
+  }
+
+  // Called (debounced) from save() so an open report tracks the form.
+  refreshReport = () => {
+    const fn = reportUpdate();
+    if (fn && sheetRef) fn.call(sheetRef);
+  };
+
+  function doDecode() {
+    const raw = ta.value.trim();
+    if (!raw) { setStatus(decStatus, "mtc-warn", "Paste a code first."); return; }
+    const built = CODEC.decode(raw);
+    const site = siteDecoder && CODEC.run(siteDecoder, raw);
+    const used = site && site.ok ? site : built;
+
+    decOut.textContent = "";
+    decOut.hidden = false;
+
+    if (!used.ok) {
+      decOut.append(el("div", { class: "mtc-out-body" }, [
+        el("p", { class: "mtc-err",
+          text: "Not a valid code — the checksum doesn't match or the format is broken." }),
+      ]));
+      setStatus(decStatus, "", "");
+      return;
+    }
+
+    // A code can pass its checksum and still hold a record this form would
+    // not encode (e.g. correct > total), so the loaded values are validated
+    // immediately rather than waiting for an Encode click.
+    touchedForm = true;
+    applyDecoded(used);
+    fName.value = state.name;
+    fVer.value = String(state.version);
+    renderRecords();
+    save();
+
+    const rows = state.records.map((r, i) => {
+      const t = TYPES.find((x) => x[0] === r.type);
+      return `#${i + 1}  ${t ? t[1] : r.type}  ${r.correct}/${r.total}  ${fmtTime(r.time)}` +
+             `${r.skipped ? `  skipped ${r.skipped}` : ""}  ${r.settings}`;
+    });
+    decOut.append(
+      el("div", { class: "mtc-out-body" }, [
+        el("pre", { text: `${state.name} · v${state.version}\n${rows.join("\n")}` }),
+      ]),
+      el("div", { class: "mtc-out-foot" }, [
+        el("span", { class: "mtc-ok", text: "checksum ✓" }),
+        built && site && site.ok !== built.ok
+          ? el("span", { class: "mtc-err", text: "decoders disagree" }) : null,
+        el("span", { class: "mtc-spacer" }),
+        el("span", { class: "mtc-meta", text: "Loaded into the form" }),
+      ]),
+    );
+    setStatus(decStatus, site && site.ok ? "mtc-ok" : "", site && site.ok
+      ? "Decoded with the site's own decoder."
+      : "Decoded with the built-in decoder.");
+  }
+
+  function doRandomize() {
+    touchedForm = true;
+    const b = state.rand;
+    const totals = feasibleTotals(b);
+    if (!totals.length) {
+      // Refuse rather than write a score the user ruled out. The menu shows
+      // the same warning next to the bounds that need widening.
+      updateRandWarning();
+      setStatus(status, "mtc-warn", `Can't randomize. ${boundsMessage(b)}`);
+      return;
+    }
+    for (const r of state.records) {
+      const total = totals[randInt(0, totals.length - 1)];
+      const [lo, hi] = scoreRange(total, b.scoreMin, b.scoreMax);
+      const ideal = Math.round((total * randInt(b.scoreMin, b.scoreMax)) / 100);
+      r.total = total;
+      r.correct = Math.min(hi, Math.max(lo, ideal));
+      r.time = randInt(b.timeMin * 60, b.timeMax * 60);
+      r.skipped = randInt(0, Math.min(b.skipMax, total));
+    }
+    renderRecords({ flash: true });
+    save();
+    const err = formErrors()[0];
+    if (err) { setStatus(status, "mtc-warn", err.message); return; }
+    const r = state.records[0];
+    const pct = r.total ? Math.round((100 * r.correct) / r.total) : 0;
+    const records = state.records.length > 1 ? ` · ${state.records.length} records` : "";
+    setStatus(status, "mtc-ok",
+      `Randomized · ${r.correct}/${r.total} (${pct}%) · ${fmtTime(r.time)}` +
+      `${r.skipped ? ` · ${r.skipped} skipped` : ""}${records}`);
+  }
+
+  function openRand() {
+    if (!randPop.hidden) return;
+    syncRandInputs();
+    updateRandWarning();
+    randPop.hidden = false;
+    const r = randCaret.getBoundingClientRect();
+    const box = randPop.getBoundingClientRect();
+    const left = Math.min(Math.max(8, r.right - box.width), Math.max(8, innerWidth - box.width - 8));
+    let top = r.top - box.height - 8;
+    if (top < 8) top = Math.min(innerHeight - box.height - 8, r.bottom + 8);
+    randPop.style.left = left + "px";
+    randPop.style.top = Math.max(8, top) + "px";
+    randCaret.setAttribute("aria-expanded", "true");
+    randInputs.totalMin.focus();
+    randInputs.totalMin.select();
+  }
+
+  function closeRand(focus) {
+    if (randPop.hidden) return;
+    randPop.hidden = true;
+    randCaret.setAttribute("aria-expanded", "false");
+    if (focus) randCaret.focus();
+  }
+
+  document.addEventListener("pointerdown", (e) => {
+    if (randPop.hidden) return;
+    if (randPop.contains(e.target) || randSplit.contains(e.target)) return;
+    closeRand();
+  }, true);
+
+  // Tabbing out of the menu closes it, so focus can never wander onto the
+  // page while a fixed panel is still floating open.
+  randPop.addEventListener("focusout", (e) => {
+    if (randPop.hidden) return;
+    if (e.relatedTarget && randPop.contains(e.relatedTarget)) return;
+    // Let a click on the menu's own button land first (Safari does not focus
+    // buttons on mousedown), then close if focus really left.
+    setTimeout(() => {
+      if (!randPop.hidden && !randPop.contains(document.activeElement)) closeRand();
+    }, 0);
+  });
+
+  function copy(text, btn) {
+    const done = () => {
+      const o = btn.textContent;
+      btn.textContent = "Copied";
+      setTimeout(() => (btn.textContent = o), 1200);
+    };
+    if (navigator.clipboard?.writeText) navigator.clipboard.writeText(text).then(done, done);
+    else {
+      const t = document.createElement("textarea");
+      t.value = text;
+      document.body.append(t);
+      t.select();
+      try { document.execCommand("copy"); } catch {}
+      t.remove();
+      done();
+    }
+  }
+
+  /* --- window: open, close, drag --- */
+  const POS_KEY = "mtn-code-studio-pos";
+  let savedPos = null;
+  try { savedPos = JSON.parse(localStorage.getItem(POS_KEY) || "null"); } catch {}
+
+  const clamp = (x, y) => {
+    const w = panel.offsetWidth, h = panel.offsetHeight;
+    return {
+      x: Math.min(Math.max(8, innerWidth - w - 8), Math.max(8, x)),
+      y: Math.min(Math.max(8, innerHeight - h - 8), Math.max(8, y)),
+    };
+  };
+  const place = (x, y) => {
+    const p = clamp(x, y);
+    panel.style.left = p.x + "px";
+    panel.style.top = p.y + "px";
+    panel.style.right = "auto";
+    panel.style.bottom = "auto";
+    return p;
+  };
+  const restorePos = () => {
+    if (!savedPos || !Number.isFinite(savedPos.x)) return;
+    savedPos = place(savedPos.x, savedPos.y);
+  };
+
+  // The panel is fixed over the page and the site's progress report sits in
+  // the same corner, so the header doubles as a drag handle. The position is
+  // remembered between visits.
+  let drag = null;
+  head.addEventListener("pointerdown", (e) => {
+    closeRand();
+    if (e.button !== 0 || e.target.closest("button, a, input, select, textarea, label")) return;
+    const r = panel.getBoundingClientRect();
+    drag = { id: e.pointerId, px: e.clientX, py: e.clientY, x: r.left, y: r.top, moved: false };
+    try { head.setPointerCapture(e.pointerId); } catch {}
+  });
+  head.addEventListener("pointermove", (e) => {
+    if (!drag || drag.id !== e.pointerId) return;
+    const dx = e.clientX - drag.px, dy = e.clientY - drag.py;
+    if (!drag.moved) {
+      if (Math.abs(dx) + Math.abs(dy) < 4) return;
+      drag.moved = true;
+    }
+    savedPos = place(drag.x + dx, drag.y + dy);
+  });
+  const endDrag = (e) => {
+    if (!drag || drag.id !== e.pointerId) return;
+    const moved = drag.moved;
+    drag = null;
+    try { head.releasePointerCapture(e.pointerId); } catch {}
+    if (moved) { try { localStorage.setItem(POS_KEY, JSON.stringify(savedPos)); } catch {} }
+  };
+  head.addEventListener("pointerup", endDrag);
+  head.addEventListener("pointercancel", endDrag);
+  addEventListener("resize", () => {
+    closeRand();
+    if (!panel.hidden && savedPos) savedPos = place(savedPos.x, savedPos.y);
+  });
+
+  let closeTimer = 0;
+  const finishClose = () => {
+    clearTimeout(closeTimer);
+    if (!panel.classList.contains("mtc-closing")) return;
+    panel.hidden = true;
+    panel.classList.remove("mtc-closing");
+    openBtn.hidden = false;
+    openBtn.focus();
+  };
+  panel.addEventListener("animationend", (e) => {
+    if (e.target === panel && e.animationName === "mtc-panel-out") finishClose();
+  });
+  const setOpen = (open) => {
+    clearTimeout(closeTimer);
+    if (open) {
+      panel.classList.remove("mtc-closing");
+      panel.hidden = false;
+      openBtn.hidden = true;
+      openBtn.setAttribute("aria-expanded", "true");
+      restorePos();
+      // The app often rewrites the URL to include the settings string after it
+      // boots, so re-read on open rather than only at load.
+      if (autoGrab()) renderRecords();
+      fName.focus();
+      return;
+    }
+    closeRand();
+    openBtn.setAttribute("aria-expanded", "false");
+    if (panel.hidden) { openBtn.hidden = false; return; }
+    panel.classList.add("mtc-closing");
+    closeTimer = setTimeout(finishClose, prefersReducedMotion() ? 0 : 250);
+  };
+  openBtn.addEventListener("click", () => setOpen(true));
+  closeBtn.addEventListener("click", () => setOpen(false));
+
+  // The exercise binds keydown on `document`, so digits typed into our fields
+  // are answered as if by the player. Intercept on `window` in the capture
+  // phase — that runs before the document listener, which then never fires.
+  const swallow = (e) => {
+    if (panel.hidden || !root.contains(e.target)) return;
+    if (e.key === "Escape") {
+      e.stopImmediatePropagation();
+      if (e.type !== "keydown") return;
+      if (!randPop.hidden) { closeRand(true); return; }
+      setOpen(false);
+      return;
+    }
+    e.stopImmediatePropagation();
+  };
+  for (const type of ["keydown", "keypress", "keyup"]) window.addEventListener(type, swallow, true);
+
+  /* --- wiring --- */
+  fName.addEventListener("input", syncShared);
+  fVer.addEventListener("input", syncShared);
+  randGo.addEventListener("click", () => { closeRand(); doRandomize(); });
+  randCaret.addEventListener("click", () => (randPop.hidden ? openRand() : closeRand()));
+  randApply.addEventListener("click", () => { closeRand(); doRandomize(); });
+  // The first edit is what turns validation on; an untouched panel stays quiet.
+  body.addEventListener("input", (e) => {
+    if (e.target.closest(".mtc-dz")) return;
+    if (!touchedForm) { touchedForm = true; paintValidation(); }
+  }, true);
+  addBtn.addEventListener("click", () => {
+    state.records.push(emptyRecord());
+    renderRecords({ newLast: true });
+    save();
+  });
+  encBtn.addEventListener("click", doEncode);
+  decBtn.addEventListener("click", doDecode);
+  ta.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) doDecode(); });
+
+  grabBtn.addEventListener("click", () => {
+    lastGrab = null;
+    if (!autoGrab()) { setStatus(status, "mtc-warn", "No exercise settings found on this page."); return; }
+    renderRecords();
+    const r = state.records[0];
+    const t = TYPES.find((x) => x[0] === r.type);
+    setStatus(status, "mtc-ok", `Picked up the ${t ? t[1] : r.type} settings.`);
+  });
+
+  /* --- boot --- */
+  // Restored state was written by someone who had already been using the
+  // form; show its problems now. A fresh panel stays quiet until touched.
+  if (load()) touchedForm = true;
+  const grabbed = autoGrab();
+  fName.value = state.name;
+  fVer.value = String(state.version);
+  spoofBox.checked = !!state.spoof;
+  renderRecords();
+  save();
+
+  // The report builder only exists once tenuto.js has run, and the site
+  // renames it between builds — poll until the source-string probe finds it.
+  let hookTries = 0;
+  const tryHook = () => {
+    const key = installReportHook();
+    installSheetHook();
+    if (key) { setHook("hooked", "on", "Wrapped " + key); return; }
+    setHook("probing", "warn");
+    if (++hookTries < 40) setTimeout(tryHook, 250);
+    else setHook("missing", "off", "The report builder was not found; spoofing is inactive.");
+  };
+  if (onExercises) setTimeout(tryHook, 250);
+
+  // The site's bridge and namespace are defined by scripts that load after
+  // document-start, so on a bare /exercises/<type> URL the live settings may
+  // not be readable yet. Keep asking for a few seconds.
+  if (!grabbed) {
+    let tries = 0;
+    const retryGrab = () => {
+      if (autoGrab()) return renderRecords();
+      if (++tries < 40) setTimeout(retryGrab, 250);
+    };
+    setTimeout(retryGrab, 250);
+  }
+
+  setCodec("checking", "warn");
+  let hashCode = "";
+  if (/\/verify\b/.test(location.pathname) && location.hash.length > 1) {
+    try { hashCode = decodeURIComponent(location.hash.slice(1)); } catch { hashCode = location.hash.slice(1); }
+    ta.value = hashCode;
+  }
+
+  // Probe the site's decoder before decoding the /verify hash, so the result
+  // says which decoder actually answered.
+  setTimeout(() => {
+    let probe = null;
+    try { probe = CODEC.encode(PROBE); } catch {}
+    siteDecoder = probe ? CODEC.findSiteDecoder(probe) : null;
+    if (siteDecoder) setCodec("hooked", "on", "The site's own decoder answered a probe code.");
+    else setCodec("built-in", "warn", "The site's decoder wasn't reachable; the built-in copy is in use.");
+    if (hashCode.trim()) doDecode();
+  }, 0);
+}
+
+if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", mount, { once: true });
+else mount();
+})();
