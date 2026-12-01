@@ -1,6 +1,6 @@
 # music practice toolkit
 
-a userscript for [musictheory.net](https://www.musictheory.net) and [the rhythm trainer](https://www.therhythmtrainer.com). i made it so band practice wouldn't turn into 100 exercises.
+a userscript for [musictheory.net](https://www.musictheory.net) and [the rhythm trainer](https://www.therhythmtrainer.com).
 
 ## install
 
@@ -42,7 +42,7 @@ the last values are in local storage. no email address is stored.
 
 ## how codes work
 
-this is the part i actually wanted to write about. a code is just the session data packed into a string:
+a code is the session data packed into a string:
 
 - `A` + 5-character groups + `Z`
 - payload: 2-bit mode, 40-bit checksum, name flag, then each record's 6-bit type, followed by correct, total-correct, skipped and time as varints
@@ -82,4 +82,4 @@ the site's bundles aren't in this repo. `check.js <code>` opens the live `/verif
 
 ## license
 
-the original code is [MIT](LICENSE). the codec in `codec.js` and in the built userscript is extracted from musictheory.net and is still their code, not mine. see [NOTICE.md](NOTICE.md).
+the original code is [MIT](LICENSE). the codec in `codec.js` and in the built userscript is extracted from musictheory.net and remains musictheory.net's code. see [NOTICE.md](NOTICE.md).

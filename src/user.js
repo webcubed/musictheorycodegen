@@ -1007,7 +1007,7 @@ function mount() {
 
   // Progress-report spoof
   // The sheet, print, copy link and copy code all come from one method. Wrap
-  // it and every copy uses our values.
+  // it and every copy uses the form's values.
   function spoofReport(rep) {
     if (!rep) return rep;
     if (!state.spoof) return rep;
@@ -1403,7 +1403,7 @@ function mount() {
   renderRecords();
   save();
 
-  // tenuto.js loads after us and renames things between builds, so poll for it.
+  // tenuto.js loads after the script and renames things between builds, so poll for it.
   let hookTries = 0;
   const tryHook = () => {
     const key = installReportHook();
