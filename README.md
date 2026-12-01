@@ -35,10 +35,32 @@ report is open and it redraws itself.
 swallows key events in the capture phase first, so typing in a field doesn't also submit
 an answer to the question underneath.
 
-**Simple and Advanced views.** Simple shows only Name, Correct, Total and the time
-fields. Advanced (the default) shows everything, including multi-record payloads,
-version, skipped, the raw payload array and the decoder. `/verify` is always Advanced,
-because decoding is the point of that page.
+**Live form.** Once a code has been encoded, editing any field re-encodes it on the
+spot. The form is checked as you type too: an invalid settings string, or a score where
+Correct is above Total, is flagged on the field straight away, and the code dims with
+*Not updating — …* instead of quietly going stale.
+
+**Randomize.** A split button fills the score and time with a random session inside
+bounds you set: total questions, score percentage, time range and skipped answers. The
+bounds sit in a small dropdown behind the caret, so they cost no panel space, and they
+are remembered. Totals are picked so the score range is reachable; if no total in range
+can reach it, the panel says so and leaves the form alone instead of writing an
+out-of-bounds score.
+
+**Native look.** The light theme follows the site's own window chrome: the system font,
+an `#f4f4f4` window with white rounded rows, 1px gray borders, beveled gray buttons
+with a dark-slate primary, and an iOS-style toggle.
+
+**Light and dark.** The panel follows `prefers-color-scheme`, down to the native
+controls, focus rings and scrollbars; dark mode translates the same layout to a dark
+palette. Motion is short and switches off under `prefers-reduced-motion`.
+
+**Simple and Advanced views.** Simple is the default: Name, Correct, Total, Time and
+the spoof toggle, nothing else. Advanced adds the settings string, type, skipped,
+version and the raw payload array; the decoder sits in a collapsed section so it is
+out of the way until you need it. `/verify` is always Advanced with the decoder open,
+because decoding is the point of that page. A view you pick is remembered; state
+written before the Simple default starts Simple.
 
 **Time in mm:ss.** Minutes and seconds, with a live preview — no more counting to 351.
 
@@ -47,20 +69,45 @@ because decoding is the point of that page.
 ## Layout
 
 ```
-🎼 Code Studio            ← the pill, bottom right
-└── Encode session        Simple | Advanced   ✕
-    Name  [ Nathan Lai ]
-    Record 1
-      settings string  [ brwy9y99999bnyyyyyb ]   (auto-grabbed)
-      type             [ 3 · interval ▾ ]        (auto-grabbed)
-      time             [ 5 ] min [ 51 ] sec   5:51
-      correct / total / skipped
-    Encode · Grab from page
-    Spoof progress report  ✓  report hook ✓
-    Decode code
+Code Studio                              Simple | Advanced   ✕
+  Name  [ Nathan Lai ]            Version  [ 0 ]        ← Advanced
+  Record 1                                              Remove
+    Settings string  [ brwy9y99999bnyyyyyb ]   (auto-grabbed)
+    Type             [ 3 · interval ▾ ]         (auto-grabbed)
+    Skipped          [ 0 ]
+    Time             [ 5 ] min [ 51 ] sec                  5:51
+    Correct  [ 37 ]   Total  [ 40 ]
+  Add record
+  [ Encode ]   [ Randomize ▾ ]   [ Grab from page ]
+  A-G16Q6-…   [ Copy ]  [ Open /verify ↗ ]        self-check ✓
+  The site's own decoder accepts this code.
+  ☑ Spoof progress report
+  ▸ Decode a code
+  ● Site codec hooked     ● Report hook hooked
 ```
 
-State is kept in `localStorage`, so your name and settings survive a reload.
+Advanced view shown; Simple hides everything marked Advanced. The caret on
+Randomize opens the bounds menu:
+
+```
+Randomize bounds
+  Total      [ 5 ] – [ 40 ]
+  Score %    [ 70 ] – [ 100 ]
+  Time, min  [ 1 ] – [ 10 ]
+  Skipped ≤  [ 3 ]
+  [ Randomize ]
+```
+
+Drag the header to move the panel — it is remembered, which is handy when the
+site's progress report wants the same corner. The footer shows whether the
+site's own codec and report builder were found; if either falls back, the panel
+says so instead of quietly doing nothing. After the first encode, editing a
+field re-encodes the code by itself; if the edit breaks the form, the field is
+marked with the reason and the code dims with a *Not updating — …* note, so a
+code that no longer matches the form never looks current.
+
+State is kept in `localStorage`, so your name, settings and panel position
+survive a reload.
 
 ---
 
@@ -110,7 +157,7 @@ can never drift out of step with the server.
   `/verify` page is different: it derives those labels itself from the settings string
   inside the code, so a code's settings always display correctly there.)
 - The report hook finds its target by a string literal that survives minification. If the
-  site redesigns the report builder, the badge in the panel will read `report hook ✗`
+  site redesigns the report builder, the panel footer will read `Report hook missing`
   rather than silently doing nothing.
 - `/verify` is deliberately left truthful — the spoof gate only applies on `/exercises/`.
 
@@ -120,6 +167,8 @@ can never drift out of step with the server.
 
 Click **Install this script** on Greasy Fork, or paste
 [`mtnet-code-studio.user.js`](mtnet-code-studio.user.js) into Tampermonkey or Violentmonkey.
+[`PUBLISHING.md`](PUBLISHING.md) has the listing copy, the pre-upload checks and the
+one code-review risk to know about before you post it.
 
 It runs with `@grant none` and `@run-at document-start`, and only on
 `musictheory.net/exercises/*` and `musictheory.net/verify*`. It touches no network
