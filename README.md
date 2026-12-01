@@ -48,7 +48,7 @@ A code is the session data packed into a string:
 - settings string uses its own 5-bit characters
 - everything goes into 5-bit groups, gets a cumulative XOR diff, then maps to the site's 32-character alphabet
 - checksum is SHA-1 of the payload, XOR-folded down to 5 bytes
-- one slot per record is never sent. it only feeds the checksum, and it has to be 0, which is why the form locks it
+- one slot per record is never sent. it only feeds the checksum, and it has to be 0, which is why the payload builder fixes it at 0
 
 ### inside the codec
 
@@ -65,7 +65,7 @@ Each record starts with a zero bit for the site's unused record-name path, follo
 
 After the fields are packed, the diff is `x[i] = 31 & (x[i] ^ x[i - 1] ^ (i & 31))`. The decoder applies the same operation with the previous symbol to undo it. The symbols then map through the code alphabet, the encoder inserts hyphens every five characters, and the result is wrapped in `A` and `Z`. The parser uppercases input, folds `O` to `0` and `I`/`L` to `1`, drops separators, and rejects a code that is not framed by `A` and `Z`.
 
-The checksum is SHA-1 over the name and record fields, XOR-folded into five bytes and stored as 40 bits. It is an integrity check, not a signature. The sixth field in the form is not transmitted with the record, but it is still part of the checksum; that is why the form locks it at zero and why changing it invalidates the code.
+The checksum is SHA-1 over the name and record fields, XOR-folded into five bytes and stored as 40 bits. It is an integrity check, not a signature. The sixth value in each record payload is not transmitted with the record, but it is still part of the checksum. `buildPayload()` fixes it at zero; changing it in a hand-built payload invalidates the code.
 
 the script doesn't have its own copy of the codec. `extract.js` pulls it out of the site's `tenuto.js`, and `build.js` puts it in the userscript, so encode and decode can't drift from what the site expects.
 
@@ -73,9 +73,9 @@ codes aren't signed. the checksum catches typos and edits, not fake scores. a we
 
 ### finding the codec
 
-The codec was not reconstructed from the format above. The site ships it inside a minified `tenuto.js`, and the functions have generated names that change between builds. `extract.js` takes a saved copy of that bundle, cuts the codec IIFE between two markers, and writes `codec.js`; `build.js` splices that exact block into the userscript. The shim around it only supplies the namespace object and exports `N$3st`.
+The codec was not reconstructed from the format above. The functions have generated names that change between builds, so the extraction is deliberate: the shim around the extracted block only supplies the namespace object and exports `N$3st`. The extraction uses two markers around the codec IIFE; they are tied to the bundle. If musictheory.net ships a different build, extraction fails instead of silently producing a stale codec.
 
-The extraction markers are tied to the bundle. If musictheory.net ships a different build, extraction fails instead of silently producing a stale codec. At runtime, Code Studio tries the current static name (`N$s9`) first, then falls back to behavior probing: `findSiteDecoder` walks `globalThis[Symbol.for("__N$$__")].$`, feeds candidates a probe callback, and keeps the one that decodes the probe and returns `true`. This is what keeps it working when the generated names change. The status line says the site's decoder accepted the code only when that probe succeeded and the live decoder agrees.
+At runtime, Code Studio includes the site's current static `N$s9` when collecting candidates, but every candidate is confirmed by behavior probing: `findSiteDecoder` walks `globalThis[Symbol.for("__N$$__")].$`, feeds candidates a probe callback, and keeps the one that decodes the probe and returns `true`. This is what keeps it working when the generated names change. The status line says the site's decoder accepted the code only when that probe succeeded and the live decoder agrees.
 
 The probe is a real code generated from `["MT Probe", 0, "3i", 3, 1, 1, 0, 0, 1]`. `test.js` round-trips a known payload and checks tampering and framing; `test-userscript.js` checks the known code and round trips against the built file.
 
