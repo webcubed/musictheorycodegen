@@ -5,7 +5,7 @@ A userscript with progress check spoofing for [musictheory.net](https://www.musi
 ## How to install
 
 1. Install the [tampermonkey](https://www.tampermonkey.net/) or [violentmonkey](https://violentmonkey.github.io/) extension.
-2. Install `practice-toolkit.user.js`.
+2. Install the userscript from [GreasyFork](https://greasyfork.org/en/scripts/608379-music-practice-toolkit) or `practice-toolkit.user.js`.
 3. The launcher is in the bottom right on either site.
 
 > [!NOTE]
