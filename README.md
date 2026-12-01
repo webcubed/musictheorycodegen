@@ -75,9 +75,9 @@ codes aren't signed. the checksum catches typos and edits, not fake scores. a we
 
 The codec was not reconstructed from the format above. The site ships it inside a minified `tenuto.js`, and the functions have generated names that change between builds. `extract.js` takes a saved copy of that bundle, cuts the codec IIFE between two markers, and writes `codec.js`; `build.js` splices that exact block into the userscript. The shim around it only supplies the namespace object and exports `N$3st`.
 
-The extraction markers are tied to the bundle. If musictheory.net ships a different build, extraction fails instead of silently producing a stale codec. At runtime, Code Studio does not hardcode the decoder name either: `findSiteDecoder` walks `globalThis[Symbol.for("__N$$__")].$`, feeds candidates a probe callback, and keeps the one that decodes the probe and returns `true`. The status line says the site's decoder accepted the code only when that probe succeeded and the live decoder agrees.
+The extraction markers are tied to the bundle. If musictheory.net ships a different build, extraction fails instead of silently producing a stale codec. At runtime, Code Studio tries the current static name (`N$s9`) first, then falls back to behavior probing: `findSiteDecoder` walks `globalThis[Symbol.for("__N$$__")].$`, feeds candidates a probe callback, and keeps the one that decodes the probe and returns `true`. This is what keeps it working when the generated names change. The status line says the site's decoder accepted the code only when that probe succeeded and the live decoder agrees.
 
-The probe is a real code generated from `["MT Probe", 0, "3i", 3, 1, 1, 0, 0, 1]`. The codec tests use the same path with a known good code and a tampered one; the built-userscript test repeats the checks after the build splices the codec in.
+The probe is a real code generated from `["MT Probe", 0, "3i", 3, 1, 1, 0, 0, 1]`. `test.js` round-trips a known payload and checks tampering and framing; `test-userscript.js` checks the known code and round trips against the built file.
 
 ## how the hooks work
 
@@ -104,7 +104,7 @@ node test.js
 node test-userscript.js
 ```
 
-`test.js` covers round-trip, canonical re-encoding, UTF-8 names, multiple records, the nonzero constant slot, tampering and framing. `test-userscript.js` extracts the codec from the built file and repeats the important checks, so a bad splice fails the build test.
+`test.js` covers round-trip, canonical re-encoding, UTF-8 names, multiple records, the nonzero constant slot, tampering and framing. `test-userscript.js` extracts the codec from the built file and repeats the known-code and round-trip checks, so a bad splice fails the build test.
 
 The fixed single-record fixture is `["Example Student", 0, "998byyngneyyyyyy", 11, 40, 40, 0, 0, 351]`. It encodes to `A-9WXMC-VW55V-WT0RE-HD7XM-FBFPH-KNEFZ-TZZH4-Z6MXC-CJF8J-8PJY7-MB2T1-Z`; `test-userscript.js` checks that exact code, and both test files round-trip the decoded payload.
 
