@@ -12,7 +12,7 @@ let chrome;
 async function launch() {
   chrome = spawn("chromium", [
     "--headless=new", `--remote-debugging-port=${PORT}`, "--no-sandbox", "--disable-gpu",
-    "--disable-dev-shm-usage", "--window-size=1280,900", "--user-data-dir=/tmp/opencode/mt-qa-profile",
+    "--disable-dev-shm-usage", "--window-size=1440,900", "--user-data-dir=/tmp/opencode/mt-qa-profile",
     "--no-first-run", "--no-default-browser-check", "about:blank",
   ], { stdio: ["ignore", "ignore", "pipe"] });
   let err = "";
@@ -84,7 +84,8 @@ async function run(url, checks) {
   const shared = {
     mounted: `!!document.querySelector('.mtc') && !!document.querySelector('.mtc-panel')`,
     href: `location.href`,
-    status: `document.querySelector('.mtc-meta[role=status]')?.textContent || ''`,
+    status: `document.querySelector('.mtc-status')?.textContent || ''`,
+    codec: `document.getElementById('mtc-codec-state')?.textContent || ''`,
     recordCount: `document.querySelectorAll('.mtc-rec').length`,
     settings: `document.querySelector('.mtc-rec input[type=text]')?.value || ''`,
     type: `document.querySelector('.mtc-rec select')?.value || ''`,
@@ -111,16 +112,25 @@ async function run(url, checks) {
       q('Record 1 skipped').value='0';q('Record 1 skipped').dispatchEvent(new Event('input',{bubbles:true}));
       [...document.querySelectorAll('.mtc-b')].find(b=>b.textContent==='Encode').click();
       return document.querySelector('.mtc-code')?.textContent||'NO CODE';})()`,
-    timePreview: `document.querySelector('.mtc-time .mtc-badge')?.textContent||''`,
+    timePreview: `document.querySelector('.mtc-timeprev')?.textContent||''`,
     selfCheck: `document.querySelector('#mtc-encout .mtc-ok,#mtc-encout .mtc-err')?.textContent||''`,
+    stale: `(function(){
+      const n=document.querySelector('.mtc-rec input[aria-label="Record 1 total"]');
+      n.value='41'; n.dispatchEvent(new Event('input',{bubbles:true}));
+      const out=document.querySelector('#mtc-encout');
+      const note=out.querySelector('.mtc-stale');
+      const res={stale:out.classList.contains('stale'), note:!!note&&!note.hidden};
+      n.value='40'; n.dispatchEvent(new Event('input',{bubbles:true}));
+      return JSON.stringify(res);})()`,
     panelBox: `(function(){const p=document.querySelector('.mtc-panel');if(!p)return 'NONE';
       const r=p.getBoundingClientRect(), vis=getComputedStyle(p).display!=='none';
       return JSON.stringify({w:Math.round(r.width),h:Math.round(r.height),visible:vis,
         inViewport:r.top>=0&&r.left>=0&&r.right<=innerWidth+1&&r.bottom<=innerHeight+1});})()`,
     decodeRound: `(function(){const el=document.querySelector('.mtc-code'); if(!el) return 'NO CODE';
+      const dz=document.querySelector('.mtc-dz'); if(dz) dz.open=true;
       const ta=document.querySelector('.mtc textarea'); ta.value=el.textContent;
       [...document.querySelectorAll('.mtc-b')].find(b=>b.textContent==='Decode').click();
-      return document.querySelector('#mtc-decout .mtc-meta')?.textContent||'NO DECODE';})()`,
+      return document.querySelector('#mtc-decout .mtc-out-foot')?.textContent||'NO DECODE';})()`,
     hookState: `document.getElementById('mtc-hook')?.textContent||''`,
     keySwallow: `(function(){
       const i=document.querySelector('.mtc-rec input[aria-label="Record 1 time (minutes)"]');
@@ -200,6 +210,18 @@ async function run(url, checks) {
         rows[k]=(e.nextElementSibling?.textContent||e.parentElement?.nextElementSibling?.textContent||'').trim();
       }
       return JSON.stringify(rows);})()`,
+    drag: `(function(){
+      const p=document.querySelector('.mtc-panel'), h=document.querySelector('.mtc-head');
+      const before=p.getBoundingClientRect();
+      const ev=(t,x,y)=>h.dispatchEvent(new PointerEvent(t,{bubbles:true,cancelable:true,clientX:x,clientY:y,pointerId:7,button:0}));
+      ev('pointerdown', before.left+80, before.top+18);
+      ev('pointermove', before.left-120, before.top-60);
+      ev('pointerup', before.left-120, before.top-60);
+      const after=p.getBoundingClientRect();
+      const out={moved:Math.round(before.left-after.left), stored:!!localStorage.getItem('mtn-code-studio-pos')};
+      localStorage.removeItem('mtn-code-studio-pos');
+      p.style.left=p.style.top=p.style.right=p.style.bottom='';
+      return JSON.stringify(out);})()`,
   }));
   console.log("--- /verify#<code> ---");
   const code = a.encode;
@@ -231,15 +253,17 @@ async function run(url, checks) {
   };
   const pass = [
     must(a.mounted === true, "mounted", a.mounted),
-    must(a.status.includes("site hook ✓"), "site-hook status", a.status),
+    must(a.codec === "hooked", "site-codec status", a.codec),
     must(a.type === "3", "type", a.type),
     must(a.settings.length > 0, "live settings fallback", a.settings),
     must(/^A-.+-Z$/.test(String(a.encode)), "encode", a.encode),
     must(a.selfCheck.includes("✓"), "self-check", a.selfCheck),
+    must((() => { try { const s = JSON.parse(a.stale); return s.stale && s.note; } catch { return false; } })(),
+         "edited form marks the code stale", a.stale),
     must(/"visible":true/.test(String(a.panelBox)) && /"inViewport":true/.test(String(a.panelBox)), "panel geometry", a.panelBox),
     must(a.decodeRound.includes("✓"), "decode round-trip", a.decodeRound),
     must(b.decoded === "Nathan Lai", "verify-page decode", b.decoded),
-    must(a.hookState.includes("✓"), "report hook installed", a.hookState),
+    must(a.hookState === "hooked", "report hook installed", a.hookState),
     must(spoofed(a.openReport, a.encode), "spoofed progress report", a.openReport),
     must(a.timePreview === "5:51", "time preview", a.timePreview),
     must(a.keySwallow === "BLOCKED", "keys stay in the panel", a.keySwallow),
@@ -248,6 +272,8 @@ async function run(url, checks) {
          JSON.parse(a.viewSimple).name === true && JSON.parse(a.viewSimple).correct === true,
          "simple view hides settings/type/skipped", a.viewSimple),
     must(a.viewAdvanced === "advanced/true", "advanced view restores settings", a.viewAdvanced),
+    must((() => { try { const d = JSON.parse(a.drag); return d.moved > 40 && d.stored; } catch { return false; } })(),
+         "panel drag + remembered position", a.drag),
     must((() => { try { return JSON.parse(a.refresh); } catch { return {}; } })().Score === "37/40, 93%",
          "live report refresh", a.refresh),
     must(c.spoofOn === true, "spoof defaults to on", c.spoofOn),
