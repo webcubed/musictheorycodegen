@@ -1151,7 +1151,7 @@ function mount() {
     const rows = state.records.map((r, i) => {
       const t = TYPES.find((x) => x[0] === r.type);
       return `#${i + 1}  ${t ? t[1] : r.type}  ${r.correct}/${r.total}  ${fmtTime(r.time)}` +
-             `${r.skipped ? `  skipped ${r.skipped}` : ""}  ${r.settings}`;
+             `${r.skipped ? `  Skipped ${r.skipped}` : ""}  ${r.settings}`;
     });
     decOut.append(
       el("div", { class: "mtc-out-body" }, [
