@@ -94,13 +94,14 @@ Notes:
 
 ## Screenshots
 
-The repo has three, regenerated with the current UI:
+The repo has three, but they predate the native restyle. Regenerate them with
+`node qa.js` in a Chromium-capable environment before uploading:
 
 - `qa-exercise.png` — the panel beside a spoofed progress report.
 - `qa-verify.png` — a decoded code on `/verify`.
 - `qa-chord.png` — the launcher on a chord exercise.
 
-Use `qa-exercise.png` as the listing screenshot.
+Use the regenerated `qa-exercise.png` as the listing screenshot.
 
 ## The one review risk
 
